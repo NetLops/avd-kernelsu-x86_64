@@ -429,17 +429,23 @@ func (s *Server) apiAVDs(w http.ResponseWriter, r *http.Request) {
 		in.Kernel = ki.Release
 		if variant != "" {
 			if !release.SupportsArch(variant, ki.Arch) {
-				in.Problems = variant + " is x86_64 only"
-			} else if as, err := getAssets(ki.Arch); err == nil {
+				in.Problems = fmt.Sprintf("%s does not support %s", variant, ki.Arch)
+			} else if as, err := getAssets(ki.Arch); err != nil {
+				in.Problems = err.Error()
+			} else {
 				if t, err := patch.ResolveTarget(as, ki); err == nil {
 					in.Target = t.ID
 				}
 				if _, err := patch.HostKsudName(as); err != nil {
 					in.Problems = err.Error()
+				} else if in.Page16K && strings.HasPrefix(variant, "kernelsu-next") &&
+					!as.Has(patch.AndroidKsudFor(variant, ki.Arch, as.Version)) {
+					if ki.Arch == sdk.ArchARM64 {
+						in.Problems = "No 16 KB arm64 ksud in this release; use KernelSU"
+					} else {
+						in.Problems = "No 16 KB ksud in this release; use a newer release or KernelSU"
+					}
 				}
-			}
-			if in.Problems == "" && ki.Arch == sdk.ArchARM64 && in.Page16K && strings.HasPrefix(variant, "kernelsu-next") {
-				in.Problems = "No 16 KB arm64 ksud in KernelSU Next; use KernelSU"
 			}
 		}
 		out = append(out, in)

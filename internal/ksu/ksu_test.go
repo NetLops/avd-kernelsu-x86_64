@@ -1,6 +1,10 @@
 package ksu
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/leemikepop/avd-kernelsu-x86_64/internal/sdk"
+)
 
 func TestIsDevKsud(t *testing.T) {
 	for ver, want := range map[string]bool{
@@ -17,5 +21,8 @@ func TestIsDevKsud(t *testing.T) {
 	}
 	if SusfsZip("v3.4.2-111-g4d58e755") != "susfs_guard_lkm_avd-x86_64-v3.4.2-111-g4d58e755.zip" {
 		t.Error(SusfsZip("v3.4.2-111-g4d58e755"))
+	}
+	if got := SusfsZipFor(sdk.ArchARM64, "v3.4.2-112-gaabbccdd"); got != "susfs_guard_lkm_avd-aarch64-v3.4.2-112-gaabbccdd.zip" {
+		t.Errorf("SusfsZipFor arm64 = %q", got)
 	}
 }

@@ -143,14 +143,10 @@ func TestAssetsCacheAndHash(t *testing.T) {
 }
 
 func TestFindForARM64(t *testing.T) {
-	if !SupportsArch("kernelsu", sdk.ArchARM64) || !SupportsArch("kernelsu-next", sdk.ArchARM64) {
-		t.Fatal("kernelsu and kernelsu-next should support arm64")
-	}
-	if SupportsArch(SusfsVariant, sdk.ArchARM64) {
-		t.Fatal("kernelsu-next-susfs should be x86_64-only")
-	}
-	if _, err := FindFor(SusfsVariant, sdk.ArchARM64, ""); err == nil {
-		t.Fatal("expected error for kernelsu-next-susfs on arm64")
+	for _, v := range Variants {
+		if !SupportsArch(v, sdk.ArchARM64) {
+			t.Fatalf("%s should support arm64", v)
+		}
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -169,6 +165,17 @@ func TestFindForARM64(t *testing.T) {
 			json.NewEncoder(w).Encode([]fakeRel{
 				{Tag: "v3.4.2", Assets: []fakeAsset{{Name: "ksud-aarch64-apple-darwin"}, {Name: "aarch64_android15-6.6_kernelsu.ko"}}},
 				{Tag: "v3.3.0", Assets: []fakeAsset{{Name: "ksud-aarch64-apple-darwin"}, {Name: "android15-6.6_kernelsu.ko"}}}, // < v3.4.0: skipped
+			})
+		case "/repos/" + Repo + "/releases":
+			json.NewEncoder(w).Encode([]fakeRel{
+				{Tag: "kernelsu-next-susfs-v3.4.2-112-gaabbccdd", Pre: true, Assets: []fakeAsset{
+					{Name: "avd-targets-arm64.json"},
+					{Name: "susfs_guard_lkm_avd-aarch64-v3.4.2-112-gaabbccdd.zip"},
+				}},
+				{Tag: "kernelsu-next-susfs-v3.4.2-111-g4d58e755", Pre: true, Assets: []fakeAsset{
+					{Name: "avd-targets.json"},
+					{Name: "susfs_guard_lkm_avd-x86_64-v3.4.2-111-g4d58e755.zip"},
+				}}, // x86_64-only: skipped for arm64
 			})
 		default:
 			http.NotFound(w, r)
@@ -193,6 +200,14 @@ func TestFindForARM64(t *testing.T) {
 	r, err := FindFor("kernelsu-next", sdk.ArchARM64, "")
 	if err != nil || r.VersionFor("kernelsu-next", sdk.ArchARM64) != "v3.4.2" {
 		t.Fatalf("kernelsu-next arm64 find = %+v, %v", r, err)
+	}
+	susfsRels, err := ListFor(SusfsVariant, sdk.ArchARM64)
+	if err != nil || len(susfsRels) != 1 || susfsRels[0].VersionFor(SusfsVariant, sdk.ArchARM64) != "v3.4.2-112-gaabbccdd" {
+		t.Fatalf("kernelsu-next-susfs arm64 list = %+v, %v", susfsRels, err)
+	}
+	sr, err := FindFor(SusfsVariant, sdk.ArchARM64, "")
+	if err != nil || sr.VersionFor(SusfsVariant, sdk.ArchARM64) != "v3.4.2-112-gaabbccdd" {
+		t.Fatalf("kernelsu-next-susfs arm64 find = %+v, %v", sr, err)
 	}
 }
 
@@ -225,5 +240,20 @@ func TestLocalAssets(t *testing.T) {
 	}
 	if arm.Version != "v3.3.2" || arm.Arch != sdk.ArchARM64 {
 		t.Fatalf("arm local assets = %+v", arm)
+	}
+
+	armSusfsDir := t.TempDir()
+	for _, n := range []string{
+		"avd-targets-arm64.json",
+		"susfs_guard_lkm_avd-aarch64-v3.4.2-112-gaabbccdd.zip",
+	} {
+		os.WriteFile(filepath.Join(armSusfsDir, n), []byte(n), 0o644)
+	}
+	armSusfs, err := OpenFor(SusfsVariant, sdk.ArchARM64, "", armSusfsDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if armSusfs.Version != "v3.4.2-112-gaabbccdd" || armSusfs.Arch != sdk.ArchARM64 {
+		t.Fatalf("arm susfs local assets = %+v", armSusfs)
 	}
 }

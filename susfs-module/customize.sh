@@ -1,7 +1,9 @@
 #!/system/bin/sh
 # Installer hook, sourced by the KernelSU module installer ($MODPATH, $KSU, $ARCH, ui_print, abort).
 [ "$KSU" = true ] || abort "- KernelSU (Next) required"
-[ "$ARCH" = x64 ] || abort "- x86_64 AVDs only (this device: $ARCH)"
+WANT_ARCH=x64
+[ -f "$MODPATH/arch" ] && read -r WANT_ARCH < "$MODPATH/arch"
+[ "$ARCH" = "$WANT_ARCH" ] || abort "- wrong architecture: this module is for $WANT_ARCH AVDs (this device: $ARCH)"
 
 REL=$(cat /proc/sys/kernel/osrelease)
 KO=

@@ -17,23 +17,33 @@ on:
         description: Upstream tag, branch or commit (e.g. v3.3.1 for kernelsu, v3.4.2 for kernelsu-next, susfs-x64-avd for kernelsu-next-susfs)
         required: true
       target:
-        description: Target id from avd-targets.json, or "all"
+        description: Target id from avd-targets*.json, or "all"
         default: all
+      arch:
+        description: Architecture matrix ("x86_64", "aarch64", or "all"; defaults to x86_64, or all for kernelsu-next-susfs)
+        type: choice
+        options: [auto, x86_64, aarch64, all]
+        default: auto
   # PRs build every target with the default inputs (kernelsu @ v3.3.1).
   pull_request:
     paths:
       - .github/avd-targets.json
+      - .github/avd-targets-arm64.json
       - .github/workflows/build-lkm.yml
+      - docker/Dockerfile.android-ndk
       - patches/**
       - scripts/build-lkm.sh
       - scripts/build-target.sh
+      - scripts/build_ksu_susfs.sh
       - scripts/fetch_kernel_source.py
+      - scripts/pack_susfs_module.py
       - scripts/x86_icall_windows.py
   workflow_call:
     inputs:
       variant: { type: string, required: true }
       ref: { type: string, required: true }
       target: { type: string, default: all }
+      arch: { type: string, default: auto }
 
 permissions:
   contents: read
@@ -50,16 +60,27 @@ jobs:
         env:
           TARGET: ${{ inputs.target || 'all' }}
           VARIANT: ${{ inputs.variant || 'kernelsu' }}
+          ARCH: ${{ inputs.arch || 'auto' }}
         run: |
           case "$VARIANT" in
             kernelsu) echo "upstream=tiann/KernelSU" >> "$GITHUB_OUTPUT" ;;
             kernelsu-next) echo "upstream=KernelSU-Next/KernelSU-Next" >> "$GITHUB_OUTPUT" ;;
-            # KernelSU-Next + the x86_64 SUSFS guard LKM, from a fork branch (preview builds).
+            # KernelSU-Next + the SUSFS guard LKM (x86_64 & arm64), from a fork branch (preview builds).
             kernelsu-next-susfs) echo "upstream=${{ github.repository_owner }}/KernelSU-Next" >> "$GITHUB_OUTPUT" ;;
             *) echo "unknown variant $VARIANT"; exit 1 ;;
           esac
-          m=$(jq -c --arg t "$TARGET" '[.targets[] | select($t == "all" or .id == $t) | {id, kmi}]' .github/avd-targets.json)
-          [ "$m" != "[]" ] || { echo "no target matches '$TARGET'"; exit 1; }
+          if [ "$ARCH" = auto ]; then
+            if [ "$VARIANT" = kernelsu-next-susfs ]; then ARCH=all; else ARCH=x86_64; fi
+          fi
+          files=()
+          case "$ARCH" in
+            x86_64)  files=(.github/avd-targets.json) ;;
+            aarch64) files=(.github/avd-targets-arm64.json) ;;
+            all)     files=(.github/avd-targets.json .github/avd-targets-arm64.json) ;;
+            *) echo "unknown arch $ARCH"; exit 1 ;;
+          esac
+          m=$(jq -sc --arg t "$TARGET" '[.[].targets[] | select($t == "all" or .id == $t) | {id, kmi, arch: (.arch // "x86_64")}]' "${files[@]}")
+          [ "$m" != "[]" ] || { echo "no target matches '$TARGET' (arch=$ARCH)"; exit 1; }
           echo "matrix=$m" >> "$GITHUB_OUTPUT"
 
   lkm:
@@ -87,7 +108,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/work/${{ matrix.target.id }}/common-*.tar.gz
-          key: kernel-src-${{ matrix.target.id }}-${{ hashFiles('.github/avd-targets.json') }}
+          key: kernel-src-${{ matrix.target.id }}-${{ hashFiles('.github/avd-targets.json', '.github/avd-targets-arm64.json') }}
           restore-keys: kernel-src-${{ matrix.target.id }}-
       - name: Build kernelsu.ko
         run: |
@@ -144,18 +165,25 @@ jobs:
         id: ndk
         with:
           ndk-version: r29
-      - name: Build ksuinit (x86_64)
+      - name: Build ksuinit (x86_64 & aarch64)
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
-          rustup update stable && rustup target add x86_64-linux-android
+          rustup update stable && rustup target add x86_64-linux-android aarch64-linux-android
           LLVM_BIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
-          export CLANG_PATH="$LLVM_BIN/x86_64-linux-android26-clang"
-          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CLANG_PATH"
-          BUILTINS="$($CLANG_PATH --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64-android.a"
-          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$BUILTINS"
-          cd userspace/ksuinit && cargo build --target=x86_64-linux-android --release
-          mkdir -p "$GITHUB_WORKSPACE/dist" && cp target/x86_64-linux-android/release/ksuinit "$GITHUB_WORKSPACE/dist/ksuinit-x86_64"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cd userspace/ksuinit
+          for arch in x86_64 aarch64; do
+            triple="${arch}-linux-android"
+            clang="$LLVM_BIN/${triple}26-clang"
+            builtins="$("$clang" --print-resource-dir)/lib/linux/libclang_rt.builtins-${arch}-android.a"
+            env_key=$(echo "$triple" | tr 'a-z-' 'A-Z_')
+            env "CLANG_PATH=$clang" \
+              "CARGO_TARGET_${env_key}_LINKER=$clang" \
+              "RUSTFLAGS=-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$builtins" \
+              cargo build --target="$triple" --release
+            cp "target/${triple}/release/ksuinit" "$GITHUB_WORKSPACE/dist/ksuinit-${arch}"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: host-tools-ksuinit
@@ -171,8 +199,10 @@ jobs:
         id: ndk
         with:
           ndk-version: r29
-      - name: Build ksu_susfs (x86_64)
-        run: bash scripts/build_ksu_susfs.sh "${{ steps.ndk.outputs.ndk-path }}" dist/ksu_susfs-x86_64
+      - name: Build ksu_susfs (x86_64 & aarch64)
+        run: |
+          bash scripts/build_ksu_susfs.sh "${{ steps.ndk.outputs.ndk-path }}" dist/ksu_susfs-x86_64 x86_64
+          bash scripts/build_ksu_susfs.sh "${{ steps.ndk.outputs.ndk-path }}" dist/ksu_susfs-aarch64 aarch64
       - uses: actions/upload-artifact@v4
         with:
           name: host-tools-ksu-susfs
@@ -194,6 +224,7 @@ jobs:
           # On-device ksud for 16 KB page-size images: the KernelSU-Next manager's libksud.so is
           # 4 KB aligned and cannot run there; `avd-ksu ksud` installs this one instead.
           - { triple: x86_64-linux-android, os: ubuntu-latest }
+          - { triple: aarch64-linux-android, os: ubuntu-latest }
     runs-on: ${{ matrix.os }}
     name: ksud (${{ matrix.triple }})
     steps:
@@ -219,19 +250,23 @@ jobs:
       - name: Build ksud
         run: |
           # 16 KB LOAD alignment (it loads on 4 KB kernels too); cross passes RUSTFLAGS through.
-          if [ "${{ matrix.triple }}" = x86_64-linux-android ]; then export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"; fi
+          case "${{ matrix.triple }}" in
+            *-linux-android) export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" ;;
+          esac
           CROSS_NO_WARNINGS=0 cross build --target ${{ matrix.triple }} --release --manifest-path ./userspace/ksud/Cargo.toml
           mkdir -p dist
           ext=""; [ "${{ matrix.triple }}" = x86_64-pc-windows-gnu ] && ext=.exe
           cp "userspace/ksud/target/${{ matrix.triple }}/release/ksud$ext" "dist/ksud-${{ matrix.triple }}$ext"
-          if [ "${{ matrix.triple }}" = x86_64-linux-android ]; then
-            aligns=$(readelf -lW "dist/ksud-${{ matrix.triple }}" | awk '$1 == "LOAD" { print $NF }')
-            [ -n "$aligns" ] || { echo "::error::no LOAD segments in the android ksud"; exit 1; }
-            for a in $aligns; do
-              [ $((a)) -ge 16384 ] || { echo "::error::android ksud LOAD align $a < 16 KB"; exit 1; }
-            done
-            echo "android ksud: LOAD segments aligned to $(echo $aligns | tr '\n' ' ')"
-          fi
+          case "${{ matrix.triple }}" in
+            *-linux-android)
+              aligns=$(readelf -lW "dist/ksud-${{ matrix.triple }}" | awk '$1 == "LOAD" { print $NF }')
+              [ -n "$aligns" ] || { echo "::error::no LOAD segments in the android ksud"; exit 1; }
+              for a in $aligns; do
+                [ $((a)) -ge 16384 ] || { echo "::error::android ksud LOAD align $a < 16 KB"; exit 1; }
+              done
+              echo "android ksud (${{ matrix.triple }}): LOAD segments aligned to $(echo $aligns | tr '\n' ' ')"
+              ;;
+          esac
       - uses: actions/upload-artifact@v4
         with:
           name: host-tools-ksud-${{ matrix.triple }}

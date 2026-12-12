@@ -83,12 +83,12 @@ jobs:
           go vet ./...
           go test ./...
           mkdir -p release
-          # Pure Go: one Linux runner builds both. Names without a version, so
+          # Pure Go: one Linux runner builds every host platform. Names without a version, so
           # releases/latest/download/<name> stays a stable link.
-          for os in windows linux; do
-            ext=; [ "$os" = windows ] && ext=.exe
-            CGO_ENABLED=0 GOOS=$os GOARCH=amd64 go build -trimpath \
-              -ldflags "-s -w -X main.version=${GITHUB_SHA::7}" -o "release/avd-ksu-${os}-x86_64${ext}" ./cmd/avd-ksu
+          for pair in windows:amd64:x86_64:.exe linux:amd64:x86_64: linux:arm64:arm64: darwin:amd64:x86_64: darwin:arm64:arm64:; do
+            IFS=: read -r os goarch label ext <<< "$pair"
+            CGO_ENABLED=0 GOOS=$os GOARCH=$goarch go build -trimpath \
+              -ldflags "-s -w -X main.version=${GITHUB_SHA::7}" -o "release/avd-ksu-${os}-${label}${ext}" ./cmd/avd-ksu
           done
       - name: Assemble release assets
         env:
@@ -112,28 +112,39 @@ jobs:
               cp "$ko" "release/${t}_${VARIANT}-${V}_susfs_guard_lkm.ko"
             done
           done
-          # host tools: ksud-<variant>-<version>-<triple>[.exe], ksuinit-x86_64-<variant>-<version>
+          # host tools: ksud-<variant>-<version>-<triple>[.exe], ksuinit-<arch>-<variant>-<version>
           for f in artifacts/host-tools*/*; do
             n=$(basename "$f")
             case "$n" in
               ksud-*) cp "$f" "release/ksud-${VARIANT}-${V}-${n#ksud-}" ;;
               ksuinit-x86_64) cp "$f" "release/ksuinit-x86_64-${VARIANT}-${V}" ;;
-              ksu_susfs-x86_64) mkdir -p cli && cp "$f" cli/ksu_susfs ;;  # goes into the module zip
+              ksuinit-aarch64) cp "$f" "release/ksuinit-aarch64-${VARIANT}-${V}" ;;
+              ksu_susfs-x86_64) mkdir -p cli && cp "$f" cli/ksu_susfs-x86_64 ;;
+              ksu_susfs-aarch64) mkdir -p cli && cp "$f" cli/ksu_susfs-aarch64 ;;
             esac
           done
           cp .github/avd-targets.json release/
-          n_ko=$(ls release/*_kernelsu.ko | wc -l)
           n_t=$(jq '.targets | length' .github/avd-targets.json)
+          if [ "$VARIANT" = kernelsu-next-susfs ]; then
+            cp .github/avd-targets-arm64.json release/
+            n_t_arm=$(jq '.targets | length' .github/avd-targets-arm64.json)
+            n_t=$((n_t + n_t_arm))
+          fi
+          n_ko=$(ls release/*_kernelsu.ko | wc -l)
           [ "$n_ko" = "$n_t" ] || { echo "::error::expected $n_t LKMs, got $n_ko"; exit 1; }
           if [ "$VARIANT" = kernelsu-next-susfs ]; then
             n_s=$(ls release/*_susfs_guard_lkm.ko | wc -l)
             [ "$n_s" = "$n_t" ] || { echo "::error::expected $n_t SUSFS LKMs, got $n_s"; exit 1; }
-            # The same modules as a KernelSU module zip (manager / `ksud module install`).
+            # The same modules as per-architecture KernelSU module zips (manager / `ksud module install`).
             fork_sha=$(gh api "repos/$OWNER/KernelSU-Next/commits/$REF" --jq .sha)
-            [ -f cli/ksu_susfs ] || { echo "::error::no ksu_susfs artifact"; exit 1; }
-            python3 scripts/pack_susfs_module.py --ko-dir release --cli cli/ksu_susfs --version "$V" \
-              --out "release/susfs_guard_lkm_avd-x86_64-${V}.zip" \
-              --source "Built from https://github.com/$OWNER/KernelSU-Next/tree/$fork_sha by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA"
+            src="Built from https://github.com/$OWNER/KernelSU-Next/tree/$fork_sha by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA"
+            for arch in x86_64 aarch64; do
+              [ -f "cli/ksu_susfs-${arch}" ] || { echo "::error::no ksu_susfs-${arch} artifact"; exit 1; }
+              python3 scripts/pack_susfs_module.py --arch "$arch" --ko-dir release \
+                --cli "cli/ksu_susfs-${arch}" --version "$V" \
+                --out "release/susfs_guard_lkm_avd-${arch}-${V}.zip" \
+                --source "$src"
+            done
             # No KernelSU-Next release has this kernel's uapi: attach the official manager that
             # upstream CI built from the fork's base commit on dev (signed with the upstream key).
             run=$(gh run list -R KernelSU-Next/KernelSU-Next -w "Build Manager CI" -c "$BASE" -s success -L 1 \
@@ -154,9 +165,12 @@ jobs:
             [ "$(ls release/*.apk | wc -l)" = 1 ] || { echo "::error::expected one $pat in $up $V"; exit 1; }
           fi
           ls release/ksud-*-x86_64-pc-windows-gnu.exe release/ksuinit-x86_64-* >/dev/null
-          ls release/avd-ksu-windows-x86_64.exe release/avd-ksu-linux-x86_64 >/dev/null
+          ls release/avd-ksu-windows-x86_64.exe release/avd-ksu-linux-x86_64 release/avd-ksu-darwin-arm64 >/dev/null
           # KernelSU-Next variants: the 16 KB aligned on-device ksud for `avd-ksu ksud`.
-          if [ "$VARIANT" != kernelsu ]; then ls "release/ksud-${VARIANT}-${V}-x86_64-linux-android" >/dev/null; fi
+          if [ "$VARIANT" != kernelsu ]; then
+            ls "release/ksud-${VARIANT}-${V}-x86_64-linux-android" "release/ksud-${VARIANT}-${V}-aarch64-linux-android" >/dev/null
+            ls "release/ksuinit-aarch64-${VARIANT}-${V}" >/dev/null
+          fi
           (cd release && sha256sum * > SHA256SUMS)
           cat release/SHA256SUMS
       - name: Release notes
@@ -177,15 +191,17 @@ jobs:
           REPO="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           {
             if [ "$VARIANT" = kernelsu-next-susfs ]; then
-              echo "**Preview, not an upstream release.** KernelSU-Next with the x86_64 SUSFS guard LKM, built from the fork branch commit [$UP@${UP_SHA:0:12}](https://github.com/$UP/tree/$UP_SHA) (\`$V\`) for stock Android Studio x86_64 AVDs, each module built against the AVD kernel's exact source."
+              echo "**Preview, not an upstream release.** KernelSU-Next with the SUSFS guard LKM (x86_64 & arm64), built from the fork branch commit [$UP@${UP_SHA:0:12}](https://github.com/$UP/tree/$UP_SHA) (\`$V\`) for stock Android Studio AVDs, each module built against the AVD kernel's exact source."
             else
               echo "${VARIANT} ${V} LKMs for stock Android Studio x86_64 AVDs, each built against the AVD kernel's exact source."
             fi
             echo
             echo "| Target | Kernel | \`kernel/common\` | Patches |"
             echo "| :--- | :--- | :--- | :--- |"
-            jq -r --arg v "$VARIANT" '.targets[] | [.id, .label, .kernel_release, ((.patches[$v] // []) | join(" "))] | @tsv' \
-              .github/avd-targets.json |
+            target_files=(.github/avd-targets.json)
+            [ "$VARIANT" = kernelsu-next-susfs ] && target_files+=(.github/avd-targets-arm64.json)
+            jq -sr --arg v "$VARIANT" '.[].targets[] | [.id, .label, .kernel_release, ((.patches[$v] // []) | join(" "))] | @tsv' \
+              "${target_files[@]}" |
             while IFS=$'\t' read -r id label rel patches; do
               sha=$(sed -n 's/^COMMON_SHA=//p' "artifacts/lkm-$id/$id.env")
               [ -n "$sha" ] || { echo "::error::no COMMON_SHA for $id" >&2; exit 1; }

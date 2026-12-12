@@ -12,6 +12,7 @@ import (
 	"github.com/leemikepop/avd-kernelsu-x86_64/internal/device"
 	"github.com/leemikepop/avd-kernelsu-x86_64/internal/patch"
 	"github.com/leemikepop/avd-kernelsu-x86_64/internal/release"
+	"github.com/leemikepop/avd-kernelsu-x86_64/internal/sdk"
 )
 
 const (
@@ -22,9 +23,17 @@ const (
 	susfsScript = "/data/adb/post-fs-data.d/50-susfs-guard.sh"
 )
 
-// SusfsZip is the release's module zip name.
+// SusfsZip is the release's x86_64 module zip name.
 func SusfsZip(version string) string {
-	return fmt.Sprintf("%s-x86_64-%s.zip", SusfsModuleID, version)
+	return SusfsZipFor(sdk.ArchX86_64, version)
+}
+
+// SusfsZipFor is the release's module zip name for arch.
+func SusfsZipFor(arch, version string) string {
+	if arch == "" {
+		arch = sdk.ArchX86_64
+	}
+	return fmt.Sprintf("%s-%s-%s.zip", SusfsModuleID, arch, version)
 }
 
 // ErrNoShellRoot: the step needs root for adb shell (a ramdisk patched with --allow-shell).
@@ -36,7 +45,7 @@ var ErrNoShellRoot = errors.New("adb shell did not get root")
 // must be allowed root, so the ramdisk needs --allow-shell for this step: this ksud asks the
 // kernel for root (`ksud debug su`) and copies itself into place (`ksud install`).
 func InstallKsud(adb *device.ADB, as *release.Assets, log io.Writer) error {
-	name := patch.AndroidKsud(as.Variant, as.Version)
+	name := patch.AndroidKsudFor(as.Variant, as.Arch, as.Version)
 	if !as.Has(name) {
 		return fmt.Errorf("%s %s has no 16 KB aligned ksud (%s); use a newer release", as.Variant, as.Version, name)
 	}
@@ -72,7 +81,7 @@ func InstallKsud(adb *device.ADB, as *release.Assets, log io.Writer) error {
 // PushSusfs copies the release's module zip to the AVD's Download folder, to be installed from
 // the manager (no root needed). It returns the path on the device.
 func PushSusfs(adb *device.ADB, as *release.Assets) (string, error) {
-	zname := SusfsZip(as.Version)
+	zname := SusfsZipFor(as.Arch, as.Version)
 	if !as.Has(zname) {
 		return "", fmt.Errorf("%s %s has no %s; use a newer release", release.SusfsVariant, as.Version, zname)
 	}
@@ -130,7 +139,7 @@ func InstallSusfs(adb *device.ADB, as *release.Assets, force bool, log io.Writer
 	if err := checkSusfsAVD(adb, force); err != nil {
 		return err
 	}
-	zname := SusfsZip(as.Version)
+	zname := SusfsZipFor(as.Arch, as.Version)
 	if !as.Has(zname) {
 		return fmt.Errorf("%s %s has no %s; use a newer release", release.SusfsVariant, as.Version, zname)
 	}

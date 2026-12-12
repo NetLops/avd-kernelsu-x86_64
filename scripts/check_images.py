@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Compare Google's current x86_64 Play Store AVD system images with .github/avd-targets.json.
+"""Compare Google's current x86_64 or arm64 Play Store AVD system images with .github/avd-targets*.json.
 
-For every x86_64 google_apis_playstore(_ps16k) image of API 33 or later in the official SDK
-repository, read the kernel release string from its kernel-ranchu (HTTP range requests: only the
+For every x86_64 or arm64-v8a google_apis_playstore(_ps16k) image of API 33 or later in the official
+SDK repository, read the kernel release string from its kernel-ranchu (HTTP range requests: only the
 zip's directory and that one file are fetched, not the whole image) and report whether a target
 covers it. A newer revision with an unknown kernel means users on the latest image get
 "no prebuilt LKM" until a target is added (see README, "Adding an AVD kernel").
 
-Usage: check_images.py [--targets .github/avd-targets.json] [--summary out.md]
+Usage: check_images.py [--arch x86_64|aarch64] [--targets PATH] [--summary out.md]
 Exit status: 0 when every current image's kernel is covered, 1 otherwise, 2 on errors.
 """
 import argparse
@@ -20,6 +20,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 BASE = "https://dl.google.com/android/repository/sys-img/google_apis_playstore/"
 UA = {"User-Agent": "avd-image-check"}
@@ -67,12 +68,20 @@ class HttpFile(io.RawIOBase):
         return len(data)
 
 
-def kernel_release(bz):
-    """Same parser as avd-ksu (internal/sdk KernelRelease): the version string the bzImage header points at."""
-    if bz[0x202:0x206] != b"HdrS":
-        raise ValueError("not an x86 bzImage")
-    off = struct.unpack_from("<H", bz, 0x20E)[0] + 0x200
-    return bz[off:bz.index(b"\0", off)].decode().split(" ")[0]
+def kernel_release(data, arch="x86_64"):
+    """Extract kernel release from an x86_64 bzImage or arm64 raw/gzipped Image."""
+    if arch == "x86_64":
+        if data[0x202:0x206] != b"HdrS":
+            raise ValueError("not an x86 bzImage")
+        off = struct.unpack_from("<H", data, 0x20E)[0] + 0x200
+        return data[off:data.index(b"\0", off)].decode().split(" ")[0]
+    raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data) if data[:2] == b"\x1f\x8b" else data
+    if len(raw) < 64 or raw[56:60] != b"ARM\x64":
+        raise ValueError("not an arm64 kernel image")
+    m = re.search(rb"Linux version ([0-9]+\.[0-9]+\.[0-9]+[^\s\x00]*)", raw)
+    if not m:
+        raise ValueError("arm64 kernel banner not found")
+    return m.group(1).decode()
 
 
 def repo_xml():
@@ -90,15 +99,15 @@ def api_key(api):
     return tuple(int(p) if p.isdigit() else 0 for p in re.split(r"[.\-]", api))
 
 
-def images(root):
-    """(api, tag, revision, zip) of each current x86_64 Play Store image, API >= 33."""
+def images(root, abi="x86_64"):
+    """(api, tag, revision, zip) of each current Play Store image for abi, API >= 33."""
     out = []
     for pkg in root.iter():
         if not pkg.tag.endswith("remotePackage"):
             continue
         path = pkg.get("path", "")       # system-images;android-35;google_apis_playstore;x86_64
         parts = path.split(";")
-        if len(parts) != 4 or parts[0] != "system-images" or parts[3] != "x86_64":
+        if len(parts) != 4 or parts[0] != "system-images" or parts[3] != abi:
             continue
         if parts[2] not in ("google_apis_playstore", "google_apis_playstore_ps16k"):
             continue
@@ -117,24 +126,35 @@ def images(root):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--targets", default=".github/avd-targets.json")
+    ap.add_argument("--arch", default="x86_64", choices=("x86_64", "aarch64", "arm64"))
+    ap.add_argument("--targets")
     ap.add_argument("--summary")
     a = ap.parse_args()
-    targets = json.load(open(a.targets, encoding="utf-8"))["targets"]
+    arch = "aarch64" if a.arch in ("aarch64", "arm64") else "x86_64"
+    abi = "arm64-v8a" if arch == "aarch64" else "x86_64"
+    targets_path = a.targets or (".github/avd-targets-arm64.json" if arch == "aarch64" else ".github/avd-targets.json")
+    targets = json.load(open(targets_path, encoding="utf-8"))["targets"]
     by_rel = {t["kernel_release"]: t for t in targets}
 
     n, root = repo_xml()
     rows, missing = [], 0
-    for api, tag, _rev, url in images(root):
+    for api, tag, _rev, url in images(root, abi):
         try:
             z = zipfile.ZipFile(io.BufferedReader(HttpFile(BASE + url), buffer_size=1 << 20))
             name = next(n for n in z.namelist() if n.endswith("/kernel-ranchu"))
-            rel = kernel_release(z.read(name)[:0x10000])
+            raw = z.read(name)
+            rel = kernel_release(raw[:0x10000] if arch == "x86_64" else raw, arch)
         except Exception as e:  # noqa: BLE001 - report and carry on with the other images
             rows.append((api, tag, url, f"error: {e}", "?"))
             missing += 1
             continue
-        t = by_rel.get(rel) or next((t for t in targets if rel.endswith("-ab" + t["build_id"])), None)
+        is4k = rel.endswith("-4k")
+        t = by_rel.get(rel) or next(
+            (t for t in targets
+             if t["kernel_release"].endswith("-4k") == is4k
+             and (rel.endswith("-ab" + t["build_id"]) or rel.endswith("-ab" + t["build_id"] + "-4k"))),
+            None,
+        )
         if t:
             note = t["id"] + ("" if url == t["probe_image"] else f" (probe image is {t['probe_image']})")
         elif "beta" in api:
@@ -146,7 +166,7 @@ def main():
         print(f"{api:6} {tag:28} {url:42} {rel:60} {note}", flush=True)
 
     stale = [t for t in targets if not any(r[3] == t["kernel_release"] for r in rows)]
-    md = [f"### Official x86_64 Play Store images (sys-img2-{n}.xml)", "",
+    md = [f"### Official {abi} Play Store images (sys-img2-{n}.xml)", "",
           "| API | Tag | Image | Kernel | Target |", "| :--- | :--- | :--- | :--- | :--- |"]
     md += [f"| {r[0]} | `{r[1]}` | `{r[2]}` | `{r[3]}` | {r[4]} |" for r in rows]
     if stale:

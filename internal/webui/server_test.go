@@ -183,6 +183,16 @@ func TestARM64APIAVDsAndVersions(t *testing.T) {
 					{"name": "KernelSU_Next_v3.4.2_33355-release.apk"},
 				},
 			}})
+		case "/repos/" + release.Repo + "/releases":
+			// Upstream repo has x86_64-only kernelsu-next-susfs releases so far.
+			json.NewEncoder(w).Encode([]map[string]any{{
+				"tag_name":   "kernelsu-next-susfs-v3.4.2-111-g4d58e755",
+				"prerelease": true,
+				"assets": []map[string]string{
+					{"name": "avd-targets.json"},
+					{"name": "susfs_guard_lkm_avd-x86_64-v3.4.2-111-g4d58e755.zip"},
+				},
+			}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -233,11 +243,42 @@ func TestARM64APIAVDsAndVersions(t *testing.T) {
 		t.Fatalf("AVD17_16K under kernelsu-next should flag 16 KB problem, got %+v", rows[1])
 	}
 
-	// Under kernelsu-next-susfs, arm64 AVDs report x86_64-only problem.
+	// Under kernelsu-next-susfs when the repo has no arm64 SUSFS release yet, arm64 AVDs report that clearly.
 	w = do(h, "GET", "/api/avds?variant=kernelsu-next-susfs", s.addr, hdr, "")
 	rows = nil
 	json.Unmarshal(w.Body.Bytes(), &rows)
-	if !strings.Contains(rows[0].Problems, "x86_64") {
-		t.Fatalf("AVD16 under susfs should report x86_64-only, got %+v", rows[0])
+	if !strings.Contains(rows[0].Problems, "no arm64") {
+		t.Fatalf("AVD16 under susfs without arm64 release should report a clear problem, got %+v", rows[0])
+	}
+
+	// With a local arm64 SUSFS --assets-dir (including 16 KB ksud), both 4KB and 16KB arm64 AVDs are supported.
+	ver := "v3.4.2-112-gaabbccdd"
+	assetsDir := t.TempDir()
+	os.WriteFile(filepath.Join(assetsDir, "ksud-kernelsu-next-susfs-"+ver+"-"+triple+ext), []byte("ksud"), 0o755)
+	os.WriteFile(filepath.Join(assetsDir, patch.AndroidKsudFor(release.SusfsVariant, sdk.ArchARM64, ver)), []byte("ksud16k"), 0o755)
+	os.WriteFile(filepath.Join(assetsDir, "susfs_guard_lkm_avd-aarch64-"+ver+".zip"), []byte("zip"), 0o644)
+	os.WriteFile(filepath.Join(assetsDir, "avd-targets-arm64.json"), []byte(`{
+		"targets": [
+			{"id":"arm64-a16-api36.0-6.6","arch":"aarch64","kmi":"android15-6.6","build_id":"13070261","kernel_release":"6.6.66-android15-8-gb66429556fb8-ab13070261-4k"},
+			{"id":"arm64-a17-api37.0-16k-6.12","arch":"aarch64","kmi":"android16-6.12","build_id":"14828483","kernel_release":"6.12.58-android16-6-gccafb60de224-ab14828483"}
+		]
+	}`), 0o644)
+	sLocal, hLocal := newTestServer()
+	sLocal.AssetsDir = assetsDir
+	hdrLocal := map[string]string{"Cookie": cookieName + "=" + sLocal.Token()}
+	w = do(hLocal, "GET", "/api/versions?variant=kernelsu-next-susfs", sLocal.addr, hdrLocal, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), ver) {
+		t.Fatalf("local versions(susfs): %d %s", w.Code, w.Body.String())
+	}
+	w = do(hLocal, "GET", "/api/avds?variant=kernelsu-next-susfs", sLocal.addr, hdrLocal, "")
+	rows = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Target != "arm64-a16-api36.0-6.6" || rows[0].Problems != "" {
+		t.Fatalf("AVD16 under local arm64 susfs: %+v", rows)
+	}
+	if rows[1].Target != "arm64-a17-api37.0-16k-6.12" || rows[1].Problems != "" {
+		t.Fatalf("AVD17_16K under local arm64 susfs: %+v", rows[1])
 	}
 }

@@ -1,0 +1,171 @@
+{
+  "ddk_release": "20260828",
+  "image_base_url": "https://dl.google.com/android/repository/sys-img/google_apis_playstore/",
+  "targets": [
+    {
+      "id": "arm64-a13-api33-5.15",
+      "arch": "aarch64",
+      "label": "Android 13 (API 33, arm64)",
+      "api_level": "33",
+      "kmi": "android13-5.15",
+      "build_id": "10871489",
+      "kernel_release": "5.15.119-android13-8-00034-gd34029c8258b-ab10871489",
+      "probe_image": "arm64-v8a-33_r09.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    },
+    {
+      "id": "arm64-a14-api34-6.1",
+      "arch": "aarch64",
+      "label": "Android 14 (API 34, arm64)",
+      "api_level": "34",
+      "kmi": "android14-6.1",
+      "build_id": "9964412",
+      "kernel_release": "6.1.23-android14-4-00257-g7e35917775b8-ab9964412",
+      "probe_image": "arm64-v8a-34_r14.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    },
+    {
+      "id": "arm64-a15-api35-6.6",
+      "arch": "aarch64",
+      "label": "Android 15 (API 35, arm64)",
+      "api_level": "35",
+      "kmi": "android15-6.6",
+      "build_id": "11987101",
+      "kernel_release": "6.6.30-android15-8-gdd9c02ccfe27-ab11987101-4k",
+      "probe_image": "arm64-v8a-35_r09.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    },
+    {
+      "id": "arm64-a15-api35-16k-6.6",
+      "arch": "aarch64",
+      "label": "Android 15 (API 35, arm64, 16 KB)",
+      "api_level": "35",
+      "kmi": "android15-6.6",
+      "build_id": "11987101",
+      "kernel_release": "6.6.30-android15-8-gdd9c02ccfe27-ab11987101",
+      "probe_image": "arm64-v8a-playstore-ps16k-35_r05.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    },
+    {
+      "id": "arm64-a16-api36.0-6.6",
+      "arch": "aarch64",
+      "label": "Android 16 (API 36.0, arm64)",
+      "api_level": "36",
+      "kmi": "android15-6.6",
+      "build_id": "13070261",
+      "kernel_release": "6.6.66-android15-8-gb66429556fb8-ab13070261-4k",
+      "probe_image": "arm64-v8a-36_r07.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    },
+    {
+      "id": "arm64-a16-api36.0-16k-6.6",
+      "arch": "aarch64",
+      "label": "Android 16 (API 36.0, arm64, 16 KB)",
+      "api_level": "36",
+      "kmi": "android15-6.6",
+      "build_id": "13812146",
+      "kernel_release": "6.6.66-android15-8-gd0c43a640eab-ab13812146",
+      "probe_image": "arm64-v8a-playstore-ps16k-36_r07.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    },
+    {
+      "id": "arm64-a16-api36.1-6.12",
+      "arch": "aarch64",
+      "label": "Android 16 QPR (API 36.1, arm64)",
+      "api_level": "36.1",
+      "kmi": "android16-6.12",
+      "build_id": "13996879",
+      "kernel_release": "6.12.38-android16-5-gbb9513914902-ab13996879-4k",
+      "probe_image": "arm64-v8a-36.1_r04.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    },
+    {
+      "id": "arm64-a16-api36.1-16k-6.12",
+      "arch": "aarch64",
+      "label": "Android 16 QPR (API 36.1, arm64, 16 KB)",
+      "api_level": "36.1",
+      "kmi": "android16-6.12",
+      "build_id": "13996879",
+      "kernel_release": "6.12.38-android16-5-gbb9513914902-ab13996879",
+      "probe_image": "arm64-v8a-playstore-ps16k-36.1_r04.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    },
+    {
+      "id": "arm64-a17-api37.0-6.12",
+      "arch": "aarch64",
+      "label": "Android 17 (API 37.0, arm64)",
+      "api_level": "37.0",
+      "kmi": "android16-6.12",
+      "build_id": "16167562",
+      "kernel_release": "6.12.81-android16-6-g4f69fc7b210c-ab16167562-4k",
+      "probe_image": "arm64-v8a-37.0_r08.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    },
+    {
+      "id": "arm64-a17-api37.0-16k-6.12",
+      "arch": "aarch64",
+      "label": "Android 17 (API 37.0, arm64, 16 KB; also API 37.2 16 KB)",
+      "api_level": "37.0",
+      "kmi": "android16-6.12",
+      "build_id": "16167562",
+      "kernel_release": "6.12.81-android16-6-g4f69fc7b210c-ab16167562",
+      "probe_image": "arm64-v8a-playstore-ps16k-37.0_r08.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    },
+    {
+      "id": "arm64-a17-api37.1-16k-6.12",
+      "arch": "aarch64",
+      "label": "Android 17 (API 37.1, arm64, 16 KB)",
+      "api_level": "37.1",
+      "kmi": "android16-6.12",
+      "build_id": "15053784",
+      "kernel_release": "6.12.69-android16-6-g214d1615c480-ab15053784",
+      "probe_image": "arm64-v8a-playstore-ps16k-37.1_r09.zip",
+      "patches": {
+        "kernelsu": [],
+        "kernelsu-next": [],
+        "kernelsu-next-susfs": []
+      }
+    }
+  ]
+}

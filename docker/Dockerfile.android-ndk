@@ -1,0 +1,20 @@
+# Reproducible Android NDK container for building ksu_susfs (x86_64 & aarch64)
+# identically on macOS, Linux, and CI/CD runners.
+# Matches `nttld/setup-ndk@v1` (ndk-version: r29) in .github/workflows/build-lkm.yml.
+FROM debian:bookworm-slim
+
+ARG NDK_VERSION=r29
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl unzip bash python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip \
+    && unzip -q /tmp/ndk.zip \
+         "android-ndk-${NDK_VERSION}/source.properties" \
+         "android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/*" \
+         -d /opt \
+    && mv "/opt/android-ndk-${NDK_VERSION}" /opt/android-ndk \
+    && rm -f /tmp/ndk.zip
+
+ENV ANDROID_NDK_HOME=/opt/android-ndk
+WORKDIR /src

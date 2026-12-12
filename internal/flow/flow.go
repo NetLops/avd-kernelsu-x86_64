@@ -201,10 +201,10 @@ func Prepare(o Options, log io.Writer) (*Plan, error) {
 	}
 	next := strings.HasPrefix(o.Variant, "kernelsu-next")
 	if next && p.Is16K {
-		if ki.Arch == sdk.ArchARM64 {
-			return nil, fmt.Errorf("16 KB arm64 image: %s %s has no 16 KB aligned ksud for arm64; use kernelsu instead", o.Variant, as.Version)
-		}
-		if !as.Has(patch.AndroidKsud(o.Variant, as.Version)) {
+		if !as.Has(patch.AndroidKsudFor(o.Variant, ki.Arch, as.Version)) {
+			if ki.Arch == sdk.ArchARM64 {
+				return nil, fmt.Errorf("16 KB arm64 image: %s %s has no 16 KB aligned ksud for arm64; use kernelsu instead", o.Variant, as.Version)
+			}
 			return nil, fmt.Errorf("16 KB image: %s %s has no 16 KB aligned ksud, so root cannot work here", o.Variant, as.Version)
 		}
 		if !o.AllowShell {
@@ -212,8 +212,8 @@ func Prepare(o Options, log io.Writer) (*Plan, error) {
 				"so this tool has to do it with root for adb shell. Allow adb shell root and start again")
 		}
 	}
-	if o.Variant == release.SusfsVariant && !as.Has(ksu.SusfsZip(as.Version)) {
-		return nil, fmt.Errorf("%s %s has no %s", o.Variant, as.Version, ksu.SusfsZip(as.Version))
+	if o.Variant == release.SusfsVariant && !as.Has(ksu.SusfsZipFor(ki.Arch, as.Version)) {
+		return nil, fmt.Errorf("%s %s has no %s", o.Variant, as.Version, ksu.SusfsZipFor(ki.Arch, as.Version))
 	}
 	if !o.InPlace {
 		p.Ramdisk = ramdiskPath(o, as.Version, false)
@@ -326,7 +326,7 @@ func Run(ctx context.Context, p *Plan, ui UI) (err error) {
 	}); err != nil {
 		return err
 	}
-	if p.Is16K && p.Arch == sdk.ArchX86_64 && strings.HasPrefix(o.Variant, "kernelsu-next") {
+	if p.Is16K && strings.HasPrefix(o.Variant, "kernelsu-next") && as.Has(patch.AndroidKsudFor(o.Variant, p.Arch, as.Version)) {
 		if err = r.step("ksud", "Install the 16 KB aligned ksud", func() error {
 			return ksu.InstallKsud(adb, as, ui)
 		}); err != nil {

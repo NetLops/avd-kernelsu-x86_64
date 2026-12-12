@@ -285,7 +285,8 @@ func PageSize16K(imageDir string) bool {
 	if b, err := os.ReadFile(filepath.Join(imageDir, "kernel_cmdline.txt")); err == nil && bytes.Contains(b, []byte("page_shift=14")) {
 		return true
 	}
-	if b, err := os.ReadFile(filepath.Join(imageDir, "source.properties")); err == nil && bytes.Contains(b, []byte("page_size_16kb")) {
+	if b, err := os.ReadFile(filepath.Join(imageDir, "source.properties")); err == nil &&
+		(bytes.Contains(b, []byte("page_size_16kb")) || bytes.Contains(b, []byte("_ps16k"))) {
 		return true
 	}
 	slashed := filepath.ToSlash(imageDir)

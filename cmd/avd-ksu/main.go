@@ -212,7 +212,7 @@ func cmdPatch(args []string) error {
 		return err
 	}
 	if !release.SupportsArch(*variant, ki.Arch) {
-		return fmt.Errorf("%s is only available for x86_64 AVDs; use kernelsu or kernelsu-next for arm64", *variant)
+		return fmt.Errorf("unsupported variant %q for %s", *variant, ki.Arch)
 	}
 	as, err := release.OpenFor(*variant, ki.Arch, *ver, *assetsDir, stdout)
 	if err != nil {
@@ -225,7 +225,7 @@ func cmdPatch(args []string) error {
 	}
 	v := as.Version
 	ksud16k := ""
-	if res.Arch == sdk.ArchX86_64 && res.Is16K && strings.HasPrefix(*variant, "kernelsu-next") && as.Has(patch.AndroidKsud(*variant, v)) {
+	if res.Is16K && strings.HasPrefix(*variant, "kernelsu-next") && as.Has(patch.AndroidKsudFor(*variant, res.Arch, v)) {
 		// The manager can neither install /data/adb/ksud nor grant root to Shell here (it has no
 		// root itself until ksud exists). `ksud` installs the release's 16 KB aligned build from
 		// adb shell, so that one step needs --allow-shell; afterwards the manager works.
@@ -288,12 +288,16 @@ func cmdKsud(args []string) error {
 	if err := validVariant(*variant, []string{"kernelsu-next", release.SusfsVariant}); err != nil {
 		return err
 	}
-	as, err := release.Open(*variant, *ver, *assetsDir, stdout)
+	adb := device.NewADB(*serial)
+	adb.Log = stdout
+	arch, err := adb.Arch()
 	if err != nil {
 		return err
 	}
-	adb := device.NewADB(*serial)
-	adb.Log = stdout
+	as, err := release.OpenFor(*variant, arch, *ver, *assetsDir, stdout)
+	if err != nil {
+		return err
+	}
 	if err := ksu.InstallKsud(adb, as, stdout); err != nil {
 		return err
 	}
@@ -319,7 +323,11 @@ func cmdSusfs(args []string) error {
 	if *remove {
 		return ksu.RemoveSusfs(adb, stdout)
 	}
-	as, err := release.Open(release.SusfsVariant, *ver, *assetsDir, stdout)
+	arch, err := adb.Arch()
+	if err != nil {
+		return err
+	}
+	as, err := release.OpenFor(release.SusfsVariant, arch, *ver, *assetsDir, stdout)
 	if err != nil {
 		return err
 	}

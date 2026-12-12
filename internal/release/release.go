@@ -48,28 +48,29 @@ var (
 	Client = &http.Client{Timeout: 10 * time.Minute}
 )
 
-// SupportsArch reports whether variant has releases for arch (sdk.ArchX86_64 or sdk.ArchARM64).
+// SupportsArch reports whether variant supports arch (sdk.ArchX86_64 or sdk.ArchARM64).
 func SupportsArch(variant, arch string) bool {
-	if arch == "" || arch == sdk.ArchX86_64 {
-		for _, v := range Variants {
-			if v == variant {
-				return true
-			}
-		}
+	if arch != "" && arch != sdk.ArchX86_64 && arch != sdk.ArchARM64 {
 		return false
 	}
-	if arch == sdk.ArchARM64 {
-		return UpstreamRepos[variant] != ""
+	for _, v := range Variants {
+		if v == variant {
+			return true
+		}
 	}
 	return false
 }
 
+func usesUpstreamRepo(variant, arch string) bool {
+	return arch == sdk.ArchARM64 && UpstreamRepos[variant] != ""
+}
+
 func repoFor(variant, arch string) (string, error) {
-	if arch == sdk.ArchARM64 {
-		if r := UpstreamRepos[variant]; r != "" {
-			return r, nil
-		}
-		return "", fmt.Errorf("%s is only available for x86_64 AVDs; use kernelsu or kernelsu-next for arm64", variant)
+	if !SupportsArch(variant, arch) {
+		return "", fmt.Errorf("unsupported variant %q for arch %q", variant, arch)
+	}
+	if usesUpstreamRepo(variant, arch) {
+		return UpstreamRepos[variant], nil
 	}
 	return Repo, nil
 }
@@ -170,6 +171,17 @@ func hasARM64Assets(r *Release) bool {
 	return hasHostKsud && hasLKM
 }
 
+// hasARM64SusfsAssets reports whether a kernelsu-next-susfs release carries arm64 assets.
+func hasARM64SusfsAssets(r *Release) bool {
+	for _, a := range r.Assets {
+		if a.Name == "avd-targets-arm64.json" ||
+			(strings.HasPrefix(a.Name, "susfs_guard_lkm_avd-aarch64-") && strings.HasSuffix(a.Name, ".zip")) {
+			return true
+		}
+	}
+	return false
+}
+
 // ListFor returns the releases of variant for arch, newest version first (drafts left out).
 func ListFor(variant, arch string) ([]*Release, error) {
 	if arch == "" {
@@ -179,8 +191,9 @@ func ListFor(variant, arch string) ([]*Release, error) {
 	if err != nil {
 		return nil, err
 	}
+	upstream := usesUpstreamRepo(variant, arch)
 	maxPages := 10
-	if arch == sdk.ArchARM64 {
+	if upstream {
 		maxPages = 3
 	}
 	prefix := variant + "-"
@@ -201,7 +214,7 @@ func ListFor(variant, arch string) ([]*Release, error) {
 			if r.Draft {
 				continue
 			}
-			if arch == sdk.ArchARM64 {
+			if upstream {
 				minVer := minUpstreamVersion[variant]
 				if strings.HasPrefix(r.TagName, "v") &&
 					(minVer == "" || CompareVersion(r.TagName, minVer) >= 0) &&
@@ -210,10 +223,13 @@ func ListFor(variant, arch string) ([]*Release, error) {
 				}
 			} else if strings.HasPrefix(r.TagName, prefix+"v") {
 				// "kernelsu-" must not match "kernelsu-next-...": the version starts with v.
+				if arch == sdk.ArchARM64 && variant == SusfsVariant && !hasARM64SusfsAssets(r) {
+					continue
+				}
 				out = append(out, r)
 			}
 		}
-		if len(rels) < 100 || (arch == sdk.ArchARM64 && len(out) > 0 && len(out) == before) {
+		if len(rels) < 100 || (upstream && len(out) > 0 && len(out) == before) {
 			break
 		}
 	}
@@ -228,7 +244,7 @@ func (r *Release) Version(variant string) string { return r.VersionFor(variant, 
 
 // VersionFor returns the version string for a release tag of variant and arch.
 func (r *Release) VersionFor(variant, arch string) string {
-	if arch == sdk.ArchARM64 {
+	if usesUpstreamRepo(variant, arch) {
 		return r.TagName
 	}
 	return strings.TrimPrefix(r.TagName, variant+"-")
@@ -273,6 +289,9 @@ func FindFor(variant, arch, version string) (*Release, error) {
 	v := version
 	if v == "" {
 		v = "(latest)"
+	}
+	if arch == sdk.ArchARM64 && variant == SusfsVariant {
+		return nil, fmt.Errorf("no arm64 %s release %s in %s (build locally with scripts/build-arm64-susfs.sh and --assets-dir, or set AVD_KSU_REPO)", variant, v, repo)
 	}
 	return nil, fmt.Errorf("no release for %s (%s) %s in %s", variant, arch, v, repo)
 }
@@ -366,6 +385,22 @@ func (a *Assets) guessVersion() string {
 		for _, arch := range []string{"-x86_64-", "-aarch64-"} {
 			if i := strings.Index(rest, arch); i > 0 {
 				return rest[:i]
+			}
+		}
+	}
+	for _, zipPrefix := range []string{"susfs_guard_lkm_avd-aarch64-", "susfs_guard_lkm_avd-x86_64-"} {
+		for name := range a.files {
+			if strings.HasPrefix(name, zipPrefix+"v") && strings.HasSuffix(name, ".zip") {
+				return strings.TrimSuffix(strings.TrimPrefix(name, zipPrefix), ".zip")
+			}
+		}
+	}
+	koMarker := "_" + a.Variant + "-"
+	for name := range a.files {
+		if i := strings.Index(name, koMarker+"v"); i > 0 && strings.HasSuffix(name, "_kernelsu.ko") {
+			rest := name[i+len(koMarker):]
+			if j := strings.Index(rest, "_kernelsu.ko"); j > 0 {
+				return rest[:j]
 			}
 		}
 	}

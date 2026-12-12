@@ -152,6 +152,22 @@ func (a *ADB) PageSize() (int, error) {
 	return strconv.Atoi(strings.TrimSpace(out))
 }
 
+// Arch returns the running device's kernel architecture (sdk.ArchX86_64 or sdk.ArchARM64).
+func (a *ADB) Arch() (string, error) {
+	out, err := a.Shell("uname -m")
+	if err != nil {
+		return "", err
+	}
+	switch m := strings.TrimSpace(out); m {
+	case "aarch64", "arm64", "arm64-v8a":
+		return sdk.ArchARM64, nil
+	case "x86_64", "x64":
+		return sdk.ArchX86_64, nil
+	default:
+		return "", fmt.Errorf("unsupported device architecture %q", m)
+	}
+}
+
 // Sync flushes /data. Do this before killing the emulator: the manager (re)writes /data/adb/ksud
 // when opened, and an unsynced ksud comes back truncated ("Exec format error", no root).
 func (a *ADB) Sync() error {

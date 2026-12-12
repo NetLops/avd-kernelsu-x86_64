@@ -24,9 +24,10 @@ const (
 	StampName   = ".avd-ksu.json" // written next to ramdisk.img after an in-place patch
 )
 
-// Target is one supported AVD kernel from avd-targets.json.
+// Target is one supported AVD kernel from avd-targets*.json.
 type Target struct {
 	ID            string `json:"id"`
+	Arch          string `json:"arch,omitempty"`
 	Label         string `json:"label"`
 	APILevel      string `json:"api_level"`
 	KMI           string `json:"kmi"`
@@ -34,14 +35,27 @@ type Target struct {
 	KernelRelease string `json:"kernel_release"`
 }
 
-// Targets is avd-targets.json.
+// Targets is avd-targets.json or avd-targets-arm64.json.
 type Targets struct {
 	Targets []Target `json:"targets"`
 }
 
-// LoadTargets reads the release's avd-targets.json.
+// LoadTargets reads the release's targets catalog for as.Arch.
 func LoadTargets(as *release.Assets) (*Targets, error) {
-	p, err := as.Get("avd-targets.json")
+	return LoadTargetsFor(as, as.Arch)
+}
+
+// LoadTargetsFor reads the release's targets catalog for arch (avd-targets-arm64.json on arm64,
+// falling back to arch-matching entries in avd-targets.json).
+func LoadTargetsFor(as *release.Assets, arch string) (*Targets, error) {
+	if arch == "" {
+		arch = sdk.ArchX86_64
+	}
+	file := "avd-targets.json"
+	if arch == sdk.ArchARM64 && as.Has("avd-targets-arm64.json") {
+		file = "avd-targets-arm64.json"
+	}
+	p, err := as.Get(file)
 	if err != nil {
 		return nil, err
 	}
@@ -49,17 +63,43 @@ func LoadTargets(as *release.Assets) (*Targets, error) {
 	if err != nil {
 		return nil, err
 	}
-	var t Targets
-	if err := json.Unmarshal(b, &t); err != nil {
-		return nil, fmt.Errorf("avd-targets.json: %w", err)
+	var all Targets
+	if err := json.Unmarshal(b, &all); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
 	}
-	return &t, nil
+	var filtered Targets
+	for _, t := range all.Targets {
+		tArch := t.Arch
+		if tArch == "" {
+			if file == "avd-targets-arm64.json" {
+				tArch = sdk.ArchARM64
+			} else {
+				tArch = sdk.ArchX86_64
+			}
+		}
+		if tArch == arch {
+			t.Arch = tArch
+			filtered.Targets = append(filtered.Targets, t)
+		}
+	}
+	return &filtered, nil
 }
 
 // Match returns the target built for this exact kernel release.
+// Exact kernel release matches win over build_id fallback, and build_id fallback requires the
+// same page-size suffix (-4k vs none) so 4 KB and 16 KB arm64 builds never cross-match.
 func (ts *Targets) Match(rel string) (Target, error) {
 	for _, t := range ts.Targets {
-		if rel == t.KernelRelease || strings.HasSuffix(rel, "-ab"+t.BuildID) {
+		if rel == t.KernelRelease {
+			return t, nil
+		}
+	}
+	is4k := strings.HasSuffix(rel, "-4k")
+	for _, t := range ts.Targets {
+		if t.BuildID == "" || strings.HasSuffix(t.KernelRelease, "-4k") != is4k {
+			continue
+		}
+		if strings.HasSuffix(rel, "-ab"+t.BuildID) || strings.HasSuffix(rel, "-ab"+t.BuildID+"-4k") {
 			return t, nil
 		}
 	}
@@ -116,10 +156,11 @@ func ARM64KMIs(as *release.Assets) []string {
 	return out
 }
 
-// ResolveTarget checks whether as supports this kernel (x86_64 via avd-targets.json,
-// arm64 via KMI lookup against upstream ARM64 GKI LKMs).
+// ResolveTarget checks whether as supports this kernel (exact target catalog for x86_64 and
+// arm64 kernelsu-next-susfs; KMI lookup against upstream ARM64 GKI LKMs for arm64 kernelsu /
+// kernelsu-next).
 func ResolveTarget(as *release.Assets, ki sdk.KernelInfo) (Target, error) {
-	if ki.Arch == sdk.ArchARM64 {
+	if ki.Arch == sdk.ArchARM64 && as.Variant != release.SusfsVariant {
 		kmi, err := sdk.ParseKMI(ki.Release)
 		if err != nil {
 			return Target{}, err
@@ -128,9 +169,9 @@ func ResolveTarget(as *release.Assets, ki sdk.KernelInfo) (Target, error) {
 			return Target{}, fmt.Errorf("no ARM64 LKM for KMI %s (%s) in %s %s (available KMIs: %s)",
 				kmi, ki.Release, as.Variant, as.Version, strings.Join(ARM64KMIs(as), ", "))
 		}
-		return Target{ID: "arm64-" + kmi, Label: "ARM64 GKI (" + kmi + ")", KMI: kmi, KernelRelease: ki.Release}, nil
+		return Target{ID: "arm64-" + kmi, Arch: sdk.ArchARM64, Label: "ARM64 GKI (" + kmi + ")", KMI: kmi, KernelRelease: ki.Release}, nil
 	}
-	ts, err := LoadTargets(as)
+	ts, err := LoadTargetsFor(as, ki.Arch)
 	if err != nil {
 		return Target{}, err
 	}
@@ -214,9 +255,17 @@ func HostTriple() (triple, ext string) {
 	return arch + "-unknown-linux-musl", ""
 }
 
-// AndroidKsud is the release's 16 KB aligned on-device ksud.
+// AndroidKsud is the release's 16 KB aligned on-device x86_64 ksud.
 func AndroidKsud(variant, version string) string {
-	return fmt.Sprintf("ksud-%s-%s-x86_64-linux-android", variant, version)
+	return AndroidKsudFor(variant, sdk.ArchX86_64, version)
+}
+
+// AndroidKsudFor is the release's 16 KB aligned on-device ksud for arch.
+func AndroidKsudFor(variant, arch, version string) string {
+	if arch == "" {
+		arch = sdk.ArchX86_64
+	}
+	return fmt.Sprintf("ksud-%s-%s-%s-linux-android", variant, version, arch)
 }
 
 // Options for Patch.
@@ -262,7 +311,7 @@ func Patch(o Options) (*Result, error) {
 	fmt.Fprintf(log, "kernel %s (%s) -> target %s (KMI %s)\n", ki.Release, ki.Arch, t.ID, t.KMI)
 	res := &Result{Target: t, Arch: ki.Arch, Kernel: ki.Release, Is16K: sdk.PageSize16K(o.ImageDir)}
 	if strings.HasPrefix(as.Variant, "kernelsu-next") && res.Is16K &&
-		(ki.Arch == sdk.ArchARM64 || !as.Has(AndroidKsud(as.Variant, as.Version))) {
+		!as.Has(AndroidKsudFor(as.Variant, ki.Arch, as.Version)) {
 		msg := "this is a 16 KB image. The KernelSU-Next manager ships a ksud that is not 16 KB aligned, " +
 			"and this release has no 16 KB aligned ksud to replace it, so root will not activate (KernelSU works)."
 		if as.Variant == release.SusfsVariant && !o.Force {
@@ -275,7 +324,7 @@ func Patch(o Options) (*Result, error) {
 	ko := o.KoPath
 	if ko == "" {
 		var koName string
-		if ki.Arch == sdk.ArchARM64 {
+		if ki.Arch == sdk.ArchARM64 && as.Variant != release.SusfsVariant {
 			koName = ARM64LKM(as, t.KMI)
 		} else {
 			koName = fmt.Sprintf("%s_%s-%s_kernelsu.ko", t.ID, as.Variant, v)
@@ -296,10 +345,17 @@ func Patch(o Options) (*Result, error) {
 	}
 	var ksuinit string
 	if ki.Arch == sdk.ArchARM64 {
-		// Upstream tiann/KernelSU ships ksuinit-aarch64; KernelSU-Next embeds aarch64/ksuinit inside ksud.
-		if as.Has("ksuinit-aarch64") {
-			if ksuinit, err = as.Get("ksuinit-aarch64"); err != nil {
-				return nil, err
+		// Release-built arm64 variants ship ksuinit-aarch64-<variant>-<version>; upstream
+		// tiann/KernelSU ships ksuinit-aarch64; upstream KernelSU-Next embeds it inside ksud.
+		for _, initName := range []string{
+			fmt.Sprintf("ksuinit-aarch64-%s-%s", as.Variant, v),
+			"ksuinit-aarch64",
+		} {
+			if as.Has(initName) {
+				if ksuinit, err = as.Get(initName); err != nil {
+					return nil, err
+				}
+				break
 			}
 		}
 	} else {

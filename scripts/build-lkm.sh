@@ -6,10 +6,10 @@
 #         /ksu = KernelSU / KernelSU-Next git repo (read-only is fine; it is cloned)
 #         /patches = this repo's patches/ dir (optional)
 # Usage:  build-lkm.sh <src.tgz> <ksu-ref> <out-dir-under-/in> [patch-relative-to-/patches ...]
-# Env:    BUILD_SUSFS=1 also builds kernel/susfs (susfs_guard_lkm.ko) into the same out dir.
+# Env:    TARGET_ARCH=x86_64|aarch64 (default: auto-detected from device.config, fallback x86_64)
+#         BUILD_SUSFS=1 also builds kernel/susfs (susfs_guard_lkm.ko) into the same out dir.
 set -euo pipefail
 SRC_TGZ=/in/$1; KSU_REF=$2; OUT=/in/$3; shift 3; PATCHES=("$@")
-unset CROSS_COMPILE; export ARCH=x86_64 LLVM=1 LLVM_IAS=1
 W=/work; KSRC=$W/common; KDIR=$W/kdir; mkdir -p "$KSRC" "$KDIR" "$OUT"
 
 echo "== extract kernel source"
@@ -19,7 +19,26 @@ cd "$KSRC"
 echo "== kernel config from kernel-ranchu (CONFIG_IKCONFIG=y)"
 CONFIG=$OUT/device.config
 sh scripts/extract-ikconfig /in/kernel-ranchu > "$CONFIG"
-grep -q '^CONFIG_X86_64=y' "$CONFIG" || { echo "config extraction failed"; exit 1; }
+
+case "${TARGET_ARCH:-}" in
+  "")
+    if grep -q '^CONFIG_ARM64=y' "$CONFIG"; then ARCH=arm64
+    elif grep -q '^CONFIG_X86_64=y' "$CONFIG"; then ARCH=x86_64
+    else echo "config extraction failed (neither CONFIG_ARM64 nor CONFIG_X86_64)"; exit 1; fi ;;
+  x86_64|x64)             ARCH=x86_64 ;;
+  aarch64|arm64|arm64-v8a) ARCH=arm64 ;;
+  *) echo "unsupported TARGET_ARCH '${TARGET_ARCH}'"; exit 1 ;;
+esac
+
+if [ "$ARCH" = arm64 ]; then
+  grep -q '^CONFIG_ARM64=y' "$CONFIG" || { echo "config extraction failed: expected CONFIG_ARM64=y"; exit 1; }
+  # Kernel 5.15 reads CROSS_COMPILE to compute clang's --target; 6.x uses LLVM=1 directly.
+  export ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu-
+else
+  grep -q '^CONFIG_X86_64=y' "$CONFIG" || { echo "config extraction failed: expected CONFIG_X86_64=y"; exit 1; }
+  unset CROSS_COMPILE; export ARCH=x86_64 LLVM=1 LLVM_IAS=1
+fi
+echo "   arch: $ARCH"
 
 # Same modpost relaxation as the upstream ddk-lkm workflows (no Module.symvers here).
 sed -i -E 's/^([[:space:]]*)check_exports\(mod\);/\1\/\/ check_exports(mod);/' scripts/mod/modpost.c
@@ -41,9 +60,10 @@ fi
 echo "== olddefconfig"
 cp "$CONFIG" "$KDIR/.config"
 make O="$KDIR" olddefconfig >/dev/null
-# Only toolchain-version strings may differ; anything else means codegen drift.
+# Only toolchain-version strings and userspace-linker capability probes (absent when
+# cross-compiling arm64 in a kernel-only DDK) may differ; anything else means codegen drift.
 DRIFT=$(diff <(grep -E '^CONFIG_' "$CONFIG" | sort) <(grep -E '^CONFIG_' "$KDIR/.config" | sort) \
-  | grep -E '^[<>]' | grep -vE 'CONFIG_(CC_VERSION_TEXT|CLANG_VERSION|LLD_VERSION|AS_VERSION|PAHOLE_VERSION|RUSTC_VERSION_TEXT|BINDGEN_VERSION_TEXT|RUSTC_VERSION|RUSTC_LLVM_VERSION|GCC_ASM_GOTO_OUTPUT_WORKAROUND)=' || true)
+  | grep -E '^[<>]' | grep -vE 'CONFIG_(CC_VERSION_TEXT|CLANG_VERSION|LLD_VERSION|AS_VERSION|PAHOLE_VERSION|RUSTC_VERSION_TEXT|BINDGEN_VERSION_TEXT|RUSTC_VERSION|RUSTC_LLVM_VERSION|GCC_ASM_GOTO_OUTPUT_WORKAROUND|CC_CAN_LINK|CC_CAN_LINK_STATIC|UAPI_HEADER_TEST)=' || true)
 if [ -n "$DRIFT" ]; then echo "!! config drift vs device:"; echo "$DRIFT" | head -40; exit 1; fi
 
 echo "== modules_prepare"
@@ -79,8 +99,10 @@ for p in ${PATCHES[@]+"${PATCHES[@]}"}; do
 done
 
 cd kernel
+KSU_MAKE_ARGS=(CONFIG_KSU=m)
+[ "$ARCH" = x86_64 ] && KSU_MAKE_ARGS+=(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=y)
 make -C "$KDIR" M="$PWD" src="$PWD" -j"$(nproc)" modules \
-  CONFIG_KSU=m CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=y > "$OUT/module.log" 2>&1 \
+  "${KSU_MAKE_ARGS[@]}" > "$OUT/module.log" 2>&1 \
   || { grep -nE 'error' "$OUT/module.log" | head -20; exit 1; }
 grep -E -- '-- KernelSU(-Next)? (version|tag):' "$OUT/module.log" | sort -u
 llvm-strip -d kernelsu.ko
