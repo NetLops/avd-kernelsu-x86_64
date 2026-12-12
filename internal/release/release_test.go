@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/leemikepop/avd-kernelsu-x86_64/internal/sdk"
 )
 
 func TestVersionKeyOrder(t *testing.T) {
@@ -25,10 +27,16 @@ func TestVersionKeyOrder(t *testing.T) {
 	}
 }
 
+type fakeAsset struct {
+	Name string `json:"name"`
+	URL  string `json:"browser_download_url"`
+}
+
 type fakeRel struct {
-	Tag string `json:"tag_name"`
-	Pre bool   `json:"prerelease"`
-	Dr  bool   `json:"draft"`
+	Tag    string      `json:"tag_name"`
+	Pre    bool        `json:"prerelease"`
+	Dr     bool        `json:"draft"`
+	Assets []fakeAsset `json:"assets,omitempty"`
 }
 
 func serveReleases(t *testing.T, rels []fakeRel) {
@@ -134,6 +142,60 @@ func TestAssetsCacheAndHash(t *testing.T) {
 	}
 }
 
+func TestFindForARM64(t *testing.T) {
+	if !SupportsArch("kernelsu", sdk.ArchARM64) || !SupportsArch("kernelsu-next", sdk.ArchARM64) {
+		t.Fatal("kernelsu and kernelsu-next should support arm64")
+	}
+	if SupportsArch(SusfsVariant, sdk.ArchARM64) {
+		t.Fatal("kernelsu-next-susfs should be x86_64-only")
+	}
+	if _, err := FindFor(SusfsVariant, sdk.ArchARM64, ""); err == nil {
+		t.Fatal("expected error for kernelsu-next-susfs on arm64")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") != "1" {
+			w.Write([]byte("[]"))
+			return
+		}
+		switch r.URL.Path {
+		case "/repos/tiann/KernelSU/releases":
+			json.NewEncoder(w).Encode([]fakeRel{
+				{Tag: "v3.3.2", Assets: []fakeAsset{{Name: "ksud-aarch64-apple-darwin"}, {Name: "lkm-aarch64-android15-6.6_kernelsu.ko"}}},
+				{Tag: "v3.2.1", Assets: []fakeAsset{{Name: "ksud-aarch64-apple-darwin"}, {Name: "android15-6.6_kernelsu.ko"}}}, // < v3.3.0 (no --ramdisk): skipped
+				{Tag: "v3.2.5", Assets: []fakeAsset{{Name: "android15-6.6_kernelsu.ko"}}},                                     // no host ksud: skipped
+			})
+		case "/repos/KernelSU-Next/KernelSU-Next/releases":
+			json.NewEncoder(w).Encode([]fakeRel{
+				{Tag: "v3.4.2", Assets: []fakeAsset{{Name: "ksud-aarch64-apple-darwin"}, {Name: "aarch64_android15-6.6_kernelsu.ko"}}},
+				{Tag: "v3.3.0", Assets: []fakeAsset{{Name: "ksud-aarch64-apple-darwin"}, {Name: "android15-6.6_kernelsu.ko"}}}, // < v3.4.0: skipped
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	old := APIBase
+	APIBase = srv.URL
+	defer func() { APIBase = old }()
+
+	rels, err := ListFor("kernelsu", sdk.ArchARM64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rels) != 1 || rels[0].TagName != "v3.3.2" {
+		t.Fatalf("kernelsu arm64 list = %+v, want only v3.3.2", rels)
+	}
+	nextRels, err := ListFor("kernelsu-next", sdk.ArchARM64)
+	if err != nil || len(nextRels) != 1 || nextRels[0].TagName != "v3.4.2" {
+		t.Fatalf("kernelsu-next arm64 list = %+v, %v; want only v3.4.2", nextRels, err)
+	}
+	r, err := FindFor("kernelsu-next", sdk.ArchARM64, "")
+	if err != nil || r.VersionFor("kernelsu-next", sdk.ArchARM64) != "v3.4.2" {
+		t.Fatalf("kernelsu-next arm64 find = %+v, %v", r, err)
+	}
+}
+
 func TestLocalAssets(t *testing.T) {
 	dir := t.TempDir()
 	for _, n := range []string{
@@ -151,5 +213,17 @@ func TestLocalAssets(t *testing.T) {
 	}
 	if a.Match("ksuinit-*") == "" {
 		t.Fatal("Match should find ksuinit")
+	}
+
+	armDir := t.TempDir()
+	for _, n := range []string{"KernelSU_v3.3.2_32767-release.apk", "ksud-aarch64-apple-darwin"} {
+		os.WriteFile(filepath.Join(armDir, n), []byte(n), 0o644)
+	}
+	arm, err := OpenFor("kernelsu", sdk.ArchARM64, "", armDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if arm.Version != "v3.3.2" || arm.Arch != sdk.ArchARM64 {
+		t.Fatalf("arm local assets = %+v", arm)
 	}
 }

@@ -1,13 +1,21 @@
 package webui
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/leemikepop/avd-kernelsu-x86_64/internal/flow"
+	"github.com/leemikepop/avd-kernelsu-x86_64/internal/patch"
+	"github.com/leemikepop/avd-kernelsu-x86_64/internal/release"
+	"github.com/leemikepop/avd-kernelsu-x86_64/internal/sdk"
 )
 
 func newTestServer() (*Server, http.Handler) {
@@ -104,3 +112,132 @@ func TestJobLogLines(t *testing.T) {
 }
 
 func flowOptions() flow.Options { return flow.Options{AVD: "x"} }
+
+func writeTestARM64Kernel(t *testing.T, path, banner string) {
+	t.Helper()
+	d := make([]byte, 0x2000)
+	copy(d[56:60], "ARM\x64")
+	copy(d[0x400:], banner+"\x00")
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	w.Write(d)
+	w.Close()
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestARM64APIAVDsAndVersions(t *testing.T) {
+	root := t.TempDir()
+	sdkDir := filepath.Join(root, "sdk")
+	avdHome := filepath.Join(root, "avd")
+	t.Setenv("ANDROID_SDK_ROOT", sdkDir)
+	t.Setenv("ANDROID_AVD_HOME", avdHome)
+	t.Setenv("AVD_KSU_DATA", filepath.Join(root, "data"))
+
+	img36 := filepath.Join(sdkDir, "system-images", "android-36", "google_apis_playstore", "arm64-v8a")
+	img37 := filepath.Join(sdkDir, "system-images", "android-37.0", "google_apis_playstore_ps16k", "arm64-v8a")
+	os.MkdirAll(img36, 0o755)
+	os.MkdirAll(img37, 0o755)
+	writeTestARM64Kernel(t, filepath.Join(img36, "kernel-ranchu"), "Linux version 6.6.66-android15-8-gb66429556fb8-ab13070261-4k (kleaf)")
+	writeTestARM64Kernel(t, filepath.Join(img37, "kernel-ranchu"), "Linux version 6.12.58-android16-6-gccafb60de224-ab14828483 (kleaf)")
+	os.WriteFile(filepath.Join(img36, "ramdisk.img"), []byte("stock"), 0o644)
+	os.WriteFile(filepath.Join(img37, "ramdisk.img"), []byte("stock"), 0o644)
+	os.WriteFile(filepath.Join(img37, "source.properties"), []byte("SystemImage.TagId=google_apis_playstore,page_size_16kb\n"), 0o644)
+
+	mkAVD := func(name, sysdir string) {
+		os.MkdirAll(filepath.Join(avdHome, name+".avd"), 0o755)
+		os.WriteFile(filepath.Join(avdHome, name+".ini"), []byte("path="+filepath.Join(avdHome, name+".avd")+"\n"), 0o644)
+		os.WriteFile(filepath.Join(avdHome, name+".avd", "config.ini"),
+			[]byte("abi.type=arm64-v8a\nhw.cpu.arch=arm64\nimage.sysdir.1="+sysdir+"\n"), 0o644)
+	}
+	mkAVD("AVD16", "system-images/android-36/google_apis_playstore/arm64-v8a/")
+	mkAVD("AVD17_16K", "system-images/android-37.0/google_apis_playstore_ps16k/arm64-v8a/")
+
+	triple, ext := patch.HostTriple()
+	hostKsud := "ksud-" + triple + ext
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") != "1" {
+			w.Write([]byte("[]"))
+			return
+		}
+		switch r.URL.Path {
+		case "/repos/tiann/KernelSU/releases":
+			json.NewEncoder(w).Encode([]map[string]any{{
+				"tag_name": "v3.3.2",
+				"assets": []map[string]string{
+					{"name": hostKsud},
+					{"name": "ksuinit-aarch64"},
+					{"name": "lkm-aarch64-android15-6.6_kernelsu.ko"},
+					{"name": "lkm-aarch64-android16-6.12_kernelsu.ko"},
+					{"name": "KernelSU_v3.3.2_32767-release.apk"},
+				},
+			}})
+		case "/repos/KernelSU-Next/KernelSU-Next/releases":
+			json.NewEncoder(w).Encode([]map[string]any{{
+				"tag_name": "v3.4.2",
+				"assets": []map[string]string{
+					{"name": hostKsud},
+					{"name": "aarch64_android15-6.6_kernelsu.ko"},
+					{"name": "aarch64_android16-6.12_kernelsu.ko"},
+					{"name": "KernelSU_Next_v3.4.2_33355-release.apk"},
+				},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gh.Close()
+	oldAPI := release.APIBase
+	release.APIBase = gh.URL
+	defer func() { release.APIBase = oldAPI }()
+
+	s, h := newTestServer()
+	hdr := map[string]string{"Cookie": cookieName + "=" + s.Token()}
+
+	// Versions for kernelsu on arm64-only host come from tiann/KernelSU.
+	w := do(h, "GET", "/api/versions?variant=kernelsu", s.addr, hdr, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"v3.3.2"`) {
+		t.Fatalf("versions(kernelsu): %d %s", w.Code, w.Body.String())
+	}
+	// kernelsu-next-susfs on arm64-only host returns empty list without 502 error.
+	w = do(h, "GET", "/api/versions?variant=kernelsu-next-susfs", s.addr, hdr, "")
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatalf("versions(susfs): %d %s", w.Code, w.Body.String())
+	}
+
+	// Both 4KB and 16KB arm64 AVDs are supported under kernelsu.
+	w = do(h, "GET", "/api/avds?variant=kernelsu", s.addr, hdr, "")
+	var rows []AVDInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("want 2 rows, got %+v", rows)
+	}
+	if rows[0].Arch != sdk.ArchARM64 || rows[0].Target != "arm64-android15-6.6" || rows[0].Problems != "" {
+		t.Fatalf("AVD16 under kernelsu: %+v", rows[0])
+	}
+	if rows[1].Arch != sdk.ArchARM64 || !rows[1].Page16K || rows[1].Target != "arm64-android16-6.12" || rows[1].Problems != "" {
+		t.Fatalf("AVD17_16K under kernelsu: %+v", rows[1])
+	}
+
+	// Under kernelsu-next, 4KB arm64 is supported while 16KB arm64 reports a clear problem.
+	w = do(h, "GET", "/api/avds?variant=kernelsu-next", s.addr, hdr, "")
+	rows = nil
+	json.Unmarshal(w.Body.Bytes(), &rows)
+	if rows[0].Target != "arm64-android15-6.6" || rows[0].Problems != "" {
+		t.Fatalf("AVD16 under kernelsu-next: %+v", rows[0])
+	}
+	if !strings.Contains(rows[1].Problems, "16 KB") {
+		t.Fatalf("AVD17_16K under kernelsu-next should flag 16 KB problem, got %+v", rows[1])
+	}
+
+	// Under kernelsu-next-susfs, arm64 AVDs report x86_64-only problem.
+	w = do(h, "GET", "/api/avds?variant=kernelsu-next-susfs", s.addr, hdr, "")
+	rows = nil
+	json.Unmarshal(w.Body.Bytes(), &rows)
+	if !strings.Contains(rows[0].Problems, "x86_64") {
+		t.Fatalf("AVD16 under susfs should report x86_64-only, got %+v", rows[0])
+	}
+}

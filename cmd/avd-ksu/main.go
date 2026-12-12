@@ -1,8 +1,8 @@
-// avd-ksu roots a stock Android Studio AVD (x86_64) with the KernelSU / KernelSU-Next LKM.
+// avd-ksu roots a stock Android Studio AVD (x86_64 or arm64) with the KernelSU / KernelSU-Next LKM.
 //
-// Only the system image's ramdisk.img is patched; the kernel stays stock. The kernelsu.ko for
-// each AVD kernel is built in CI against that kernel's exact source and published in this
-// repository's GitHub Releases, together with host ksud binaries.
+// Only the system image's ramdisk.img is patched; the kernel stays stock. x86_64 AVDs use
+// per-kernel LKMs published in this repository's GitHub Releases; arm64 AVDs use upstream
+// standard GKI LKMs directly.
 package main
 
 import (
@@ -24,7 +24,7 @@ import (
 // version is set at build time (-ldflags "-X main.version=...").
 var version = "dev"
 
-const usage = `avd-ksu %s: root a stock Android Studio AVD (x86_64) with KernelSU / KernelSU-Next LKM.
+const usage = `avd-ksu %s: root a stock Android Studio AVD (x86_64 or arm64) with KernelSU / KernelSU-Next LKM.
 
 Without arguments it opens the graphical interface in your browser.
 
@@ -140,13 +140,13 @@ func cmdList(args []string) error {
 	for _, a := range avds {
 		img, err := a.ImageDir()
 		if err == nil {
-			var rel string
-			if rel, err = sdk.KernelRelease(filepath.Join(img, "kernel-ranchu")); err == nil {
+			var ki sdk.KernelInfo
+			if ki, err = sdk.InspectKernel(filepath.Join(img, "kernel-ranchu")); err == nil {
 				abi := a.Config["abi.type"]
 				if abi == "" {
-					abi = "?"
+					abi = ki.Arch
 				}
-				fmt.Fprintf(stdout, "%-24s %-8s %s\n%24s %s\n%24s ramdisk: %s\n", a.Name, abi, rel, "", img, "", patch.RamdiskState(img))
+				fmt.Fprintf(stdout, "%-24s %-10s %s\n%24s %s\n%24s ramdisk: %s\n", a.Name, abi, ki.Release, "", img, "", patch.RamdiskState(img))
 				continue
 			}
 		}
@@ -166,11 +166,11 @@ func cmdStatus(args []string) error {
 	if err != nil {
 		return err
 	}
-	rel, err := sdk.KernelRelease(filepath.Join(img, "kernel-ranchu"))
+	ki, err := sdk.InspectKernel(filepath.Join(img, "kernel-ranchu"))
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "image:   %s\nkernel:  %s\nramdisk: %s\n", img, rel, patch.RamdiskState(img))
+	fmt.Fprintf(stdout, "image:   %s\narch:    %s\nkernel:  %s\nramdisk: %s\n", img, ki.Arch, ki.Release, patch.RamdiskState(img))
 	return nil
 }
 
@@ -207,7 +207,14 @@ func cmdPatch(args []string) error {
 	if err != nil {
 		return err
 	}
-	as, err := release.Open(*variant, *ver, *assetsDir, stdout)
+	ki, err := sdk.InspectKernel(filepath.Join(img, "kernel-ranchu"))
+	if err != nil {
+		return err
+	}
+	if !release.SupportsArch(*variant, ki.Arch) {
+		return fmt.Errorf("%s is only available for x86_64 AVDs; use kernelsu or kernelsu-next for arm64", *variant)
+	}
+	as, err := release.OpenFor(*variant, ki.Arch, *ver, *assetsDir, stdout)
 	if err != nil {
 		return err
 	}
@@ -218,7 +225,7 @@ func cmdPatch(args []string) error {
 	}
 	v := as.Version
 	ksud16k := ""
-	if res.Is16K && strings.HasPrefix(*variant, "kernelsu-next") && as.Has(patch.AndroidKsud(*variant, v)) {
+	if res.Arch == sdk.ArchX86_64 && res.Is16K && strings.HasPrefix(*variant, "kernelsu-next") && as.Has(patch.AndroidKsud(*variant, v)) {
 		// The manager can neither install /data/adb/ksud nor grant root to Shell here (it has no
 		// root itself until ksud exists). `ksud` installs the release's 16 KB aligned build from
 		// adb shell, so that one step needs --allow-shell; afterwards the manager works.

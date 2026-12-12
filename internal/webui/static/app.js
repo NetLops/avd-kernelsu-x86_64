@@ -87,11 +87,15 @@ function renderAVDs() {
   $("#avd-empty").hidden = avds.length > 0;
   if (!avds.some(a => a.name === selected)) selected = "";
   for (const a of avds) {
-    const ok = !a.error && a.target;
+    const ok = !a.error && !a.problem && a.target;
     const radio = el("input", { type: "radio", name: "avd", value: a.name, "aria-label": a.name,
       checked: a.name === selected, onchange: () => { selected = a.name; updateGo(); } });
-    const android = a.api ? "API " + a.api + (a.page16k ? " · 16 KB" : "") : "?";
+    const archLabel = a.arch === "aarch64" ? "arm64" : (a.arch || "");
+    const android = a.api
+      ? "API " + a.api + (archLabel ? " · " + archLabel : "") + (a.page16k ? " · 16 KB" : "")
+      : (archLabel || "?");
     const support = a.error ? el("span", { class: "tag bad", title: a.error }, a.error.slice(0, 60))
+      : a.problem ? el("span", { class: "tag bad", title: a.problem }, a.problem.slice(0, 60))
       : el("span", { class: "tag " + (ok ? "ok" : "bad"), title: a.kernel }, ok ? t("supported") : t("unsupported"));
     let root = t("rootNone");
     if (a.setup) root = t("rootSetup", a.setup.variant, a.setup.version);
@@ -115,9 +119,11 @@ function updateGo() {
   let why = "";
   if (busy) why = t("whyBusy");
   else if (!a) why = t("whyPick");
+  else if (a.error) why = a.error;
+  else if (a.problem) why = a.problem;
   else if (!a.target) why = t("whyUnsupported");
   else if (a.running) why = t("whyRunning");
-  else if (a.page16k && $("#variant").value !== "kernelsu" && !$("#allow-shell").checked) why = t("why16k");
+  else if (a.page16k && a.arch !== "aarch64" && $("#variant").value !== "kernelsu" && !$("#allow-shell").checked) why = t("why16k");
   $("#go").disabled = !!why;
   $("#go-why").textContent = why;
 }

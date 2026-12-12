@@ -1,19 +1,33 @@
-// Package sdk finds the Android SDK, the AVDs and their system images, and reads the kernel
-// release of an x86_64 kernel-ranchu.
+// Package sdk finds the Android SDK, the AVDs and their system images, and inspects x86_64 and
+// arm64 kernel-ranchu binaries.
 package sdk
 
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
+
+// Kernel architectures (matching ksud's --arch values).
+const (
+	ArchX86_64 = "x86_64"
+	ArchARM64  = "aarch64"
+)
+
+// KernelInfo is the architecture and release string read from kernel-ranchu.
+type KernelInfo struct {
+	Arch    string // ArchX86_64 or ArchARM64
+	Release string // e.g. "6.6.66-android15-8-gb66429556fb8-ab13070261-4k"
+}
 
 // Root returns the Android SDK directory: $ANDROID_SDK_ROOT, $ANDROID_HOME, or the default
 // install location of Android Studio.
@@ -135,38 +149,147 @@ func (a AVD) ImageDir() (string, error) {
 	return p, nil
 }
 
-// KernelRelease reads the release string ("6.6.66-android15-8-...") from an x86 bzImage.
-func KernelRelease(path string) (string, error) {
+// InspectKernel reads the architecture and release string ("6.6.66-android15-8-...") from an
+// x86_64 bzImage or an arm64 Linux Image (raw or gzip-compressed).
+func InspectKernel(path string) (KernelInfo, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return KernelInfo{}, err
 	}
 	defer f.Close()
 	d := make([]byte, 0x10000)
 	n, err := io.ReadFull(f, d)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return "", err
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return KernelInfo{}, err
 	}
 	d = d[:n]
-	if len(d) < 0x210 || string(d[0x202:0x206]) != "HdrS" {
-		return "", fmt.Errorf("%s is not an x86 bzImage (arm64 AVDs are not supported)", path)
+	if len(d) >= 0x210 && string(d[0x202:0x206]) == "HdrS" {
+		off := int(binary.LittleEndian.Uint16(d[0x20E:])) + 0x200
+		if off >= len(d) {
+			return KernelInfo{}, fmt.Errorf("%s: kernel version string out of range", path)
+		}
+		end := bytes.IndexByte(d[off:], 0)
+		if end < 0 {
+			return KernelInfo{}, fmt.Errorf("%s: unterminated kernel version string", path)
+		}
+		rel, _, _ := strings.Cut(string(d[off:off+end]), " ")
+		return KernelInfo{Arch: ArchX86_64, Release: rel}, nil
 	}
-	off := int(binary.LittleEndian.Uint16(d[0x20E:])) + 0x200
-	if off >= len(d) {
-		return "", fmt.Errorf("%s: kernel version string out of range", path)
+
+	var r io.Reader = io.MultiReader(bytes.NewReader(d), f)
+	if len(d) >= 2 && d[0] == 0x1f && d[1] == 0x8b {
+		gz, err := gzip.NewReader(r)
+		if err != nil {
+			return KernelInfo{}, fmt.Errorf("%s: gzip header: %w", path, err)
+		}
+		defer gz.Close()
+		r = gz
 	}
-	end := bytes.IndexByte(d[off:], 0)
-	if end < 0 {
-		return "", fmt.Errorf("%s: unterminated kernel version string", path)
+	hdr := make([]byte, 64)
+	hn, err := io.ReadFull(r, hdr)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return KernelInfo{}, err
 	}
-	rel, _, _ := strings.Cut(string(d[off:off+end]), " ")
-	return rel, nil
+	hdr = hdr[:hn]
+	if len(hdr) < 60 || string(hdr[56:60]) != "ARM\x64" {
+		return KernelInfo{}, fmt.Errorf("%s is not an x86_64 bzImage or arm64 kernel Image", path)
+	}
+	rel, err := scanLinuxBanner(io.MultiReader(bytes.NewReader(hdr), r))
+	if err != nil {
+		return KernelInfo{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return KernelInfo{Arch: ArchARM64, Release: rel}, nil
 }
 
-// PageSize16K reports whether the image boots with 16 KB pages (page_shift=14 in its cmdline).
+// KernelRelease reads the release string ("6.6.66-android15-8-...") from kernel-ranchu.
+func KernelRelease(path string) (string, error) {
+	ki, err := InspectKernel(path)
+	return ki.Release, err
+}
+
+var bannerPrefix = []byte("Linux version ")
+
+// scanLinuxBanner streams r in fixed-size chunks looking for "Linux version <digit>...".
+func scanLinuxBanner(r io.Reader) (string, error) {
+	const chunkSize = 64 * 1024
+	const maxBanner = 256
+	buf := make([]byte, chunkSize+maxBanner)
+	carry := 0
+	for {
+		n, err := r.Read(buf[carry : carry+chunkSize])
+		data := buf[:carry+n]
+		eof := errors.Is(err, io.EOF)
+		if rel, ok := findBannerRelease(data, eof); ok {
+			return rel, nil
+		}
+		if eof {
+			return "", errors.New("Linux version banner not found in arm64 kernel Image")
+		}
+		if err != nil {
+			return "", err
+		}
+		if len(data) > maxBanner {
+			copy(buf[:maxBanner], data[len(data)-maxBanner:])
+			carry = maxBanner
+		} else {
+			carry = len(data)
+		}
+	}
+}
+
+func findBannerRelease(data []byte, eof bool) (string, bool) {
+	for pos := 0; pos < len(data); {
+		i := bytes.Index(data[pos:], bannerPrefix)
+		if i < 0 {
+			return "", false
+		}
+		start := pos + i + len(bannerPrefix)
+		if start >= len(data) {
+			return "", false
+		}
+		// Skip format strings such as "Linux version %s".
+		if data[start] < '0' || data[start] > '9' {
+			pos = start
+			continue
+		}
+		end := start
+		for end < len(data) && data[end] != ' ' && data[end] != '\n' && data[end] != 0 {
+			end++
+		}
+		if end == len(data) && !eof {
+			// Release token may be split across the chunk boundary; wait for the next chunk.
+			return "", false
+		}
+		if end > start && bytes.ContainsRune(data[start:end], '.') {
+			return string(data[start:end]), true
+		}
+		pos = start
+	}
+	return "", false
+}
+
+var kmiRe = regexp.MustCompile(`^(\d+\.\d+)[^\s]*-(android\d+)(?:-|$)`)
+
+// ParseKMI extracts the GKI KMI ("android15-6.6") from a kernel release string.
+func ParseKMI(release string) (string, error) {
+	m := kmiRe.FindStringSubmatch(release)
+	if m == nil {
+		return "", fmt.Errorf("cannot determine GKI KMI from kernel release %q", release)
+	}
+	return m[2] + "-" + m[1], nil
+}
+
+// PageSize16K reports whether the image boots with 16 KB pages (page_shift=14 on x86_64, or
+// page_size_16kb / _ps16k on arm64 and x86_64 SDK images).
 func PageSize16K(imageDir string) bool {
-	b, err := os.ReadFile(filepath.Join(imageDir, "kernel_cmdline.txt"))
-	return err == nil && bytes.Contains(b, []byte("page_shift=14"))
+	if b, err := os.ReadFile(filepath.Join(imageDir, "kernel_cmdline.txt")); err == nil && bytes.Contains(b, []byte("page_shift=14")) {
+		return true
+	}
+	if b, err := os.ReadFile(filepath.Join(imageDir, "source.properties")); err == nil && bytes.Contains(b, []byte("page_size_16kb")) {
+		return true
+	}
+	slashed := filepath.ToSlash(imageDir)
+	return strings.Contains(slashed, "_ps16k/") || strings.HasSuffix(slashed, "_ps16k")
 }
 
 // Exe returns the path of an SDK tool such as platform-tools/adb or emulator/emulator, adding

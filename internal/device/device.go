@@ -297,6 +297,9 @@ func StartEmulator(avd, ramdisk, logPath string) (*Emulator, error) {
 	}
 	defer lf.Close() // the child keeps its own handle
 	c := exec.Command(exe, args...)
+	if root, err := sdk.Root(); err == nil {
+		c.Env = withValidSDKEnv(os.Environ(), root)
+	}
 	c.Stdout, c.Stderr = lf, lf
 	proc.Detach(c)
 	if err := c.Start(); err != nil {
@@ -306,6 +309,20 @@ func StartEmulator(avd, ramdisk, logPath string) (*Emulator, error) {
 		exited: make(chan struct{})}
 	go func() { c.Wait(); close(e.exited) }()
 	return e, nil
+}
+
+// withValidSDKEnv ensures the spawned emulator does not inherit a stale ANDROID_HOME /
+// ANDROID_SDK_ROOT pointing to a missing path (e.g. an unmounted volume) after sdk.Root()
+// fell back to the default SDK location.
+func withValidSDKEnv(env []string, root string) []string {
+	out := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "ANDROID_SDK_ROOT=") || strings.HasPrefix(kv, "ANDROID_HOME=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "ANDROID_SDK_ROOT="+root, "ANDROID_HOME="+root)
 }
 
 // Exited is closed when the emulator process ends.

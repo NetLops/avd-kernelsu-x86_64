@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/leemikepop/avd-kernelsu-x86_64/internal/proc"
@@ -71,10 +72,94 @@ func (ts *Targets) Match(rel string) (Target, error) {
 		rel, strings.Join(known, "\n  "))
 }
 
+// ARM64LKM returns the ARM64 GKI kernelsu.ko asset name for kmi in as, or "".
+func ARM64LKM(as *release.Assets, kmi string) string {
+	for _, name := range []string{
+		fmt.Sprintf("lkm-aarch64-%s_kernelsu.ko", kmi),
+		fmt.Sprintf("aarch64_%s_kernelsu.ko", kmi),
+		fmt.Sprintf("aarch64-%s_kernelsu.ko", kmi),
+		fmt.Sprintf("%s_kernelsu.ko", kmi),
+	} {
+		if as.Has(name) {
+			return name
+		}
+	}
+	return ""
+}
+
+// ARM64KMIs returns the sorted GKI KMI names that have an ARM64 LKM in as.
+func ARM64KMIs(as *release.Assets) []string {
+	seen := map[string]bool{}
+	for _, n := range as.Names() {
+		if !strings.HasSuffix(n, "_kernelsu.ko") ||
+			strings.HasPrefix(n, "lkm-x86_64-") ||
+			strings.HasPrefix(n, "x86_64_") ||
+			strings.HasPrefix(n, "x86_64-") {
+			continue
+		}
+		kmi := strings.TrimSuffix(n, "_kernelsu.ko")
+		for _, p := range []string{"lkm-aarch64-", "aarch64_", "aarch64-"} {
+			if strings.HasPrefix(kmi, p) {
+				kmi = strings.TrimPrefix(kmi, p)
+				break
+			}
+		}
+		if strings.HasPrefix(kmi, "android") {
+			seen[kmi] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ResolveTarget checks whether as supports this kernel (x86_64 via avd-targets.json,
+// arm64 via KMI lookup against upstream ARM64 GKI LKMs).
+func ResolveTarget(as *release.Assets, ki sdk.KernelInfo) (Target, error) {
+	if ki.Arch == sdk.ArchARM64 {
+		kmi, err := sdk.ParseKMI(ki.Release)
+		if err != nil {
+			return Target{}, err
+		}
+		if ARM64LKM(as, kmi) == "" {
+			return Target{}, fmt.Errorf("no ARM64 LKM for KMI %s (%s) in %s %s (available KMIs: %s)",
+				kmi, ki.Release, as.Variant, as.Version, strings.Join(ARM64KMIs(as), ", "))
+		}
+		return Target{ID: "arm64-" + kmi, Label: "ARM64 GKI (" + kmi + ")", KMI: kmi, KernelRelease: ki.Release}, nil
+	}
+	ts, err := LoadTargets(as)
+	if err != nil {
+		return Target{}, err
+	}
+	return ts.Match(ki.Release)
+}
+
+// HostKsudName returns the host ksud asset name in as for the current OS/arch.
+func HostKsudName(as *release.Assets) (string, error) {
+	triple, ext := HostTriple()
+	for _, name := range []string{
+		fmt.Sprintf("ksud-%s-%s-%s%s", as.Variant, as.Version, triple, ext),
+		fmt.Sprintf("ksud-%s%s", triple, ext),
+	} {
+		if as.Has(name) {
+			return name, nil
+		}
+	}
+	hint := ""
+	if runtime.GOOS == "windows" && as.Arch == sdk.ArchARM64 && as.Variant == "kernelsu-next" {
+		hint = " (upstream KernelSU-Next releases do not attach a Windows ksud.exe; use kernelsu or pass --ksud)"
+	}
+	return "", fmt.Errorf("no host ksud for %s in %s %s%s", triple, as.Variant, as.Version, hint)
+}
+
 // Stamp records an in-place patch.
 type Stamp struct {
 	Variant string `json:"variant"`
 	Version string `json:"version"`
+	Arch    string `json:"arch,omitempty"`
 	Target  string `json:"target"`
 	Kernel  string `json:"kernel"`
 }
@@ -149,6 +234,7 @@ type Options struct {
 // Result of Patch.
 type Result struct {
 	Target  Target
+	Arch    string
 	Kernel  string
 	Is16K   bool
 	Written string // the patched ramdisk
@@ -165,21 +251,18 @@ func Patch(o Options) (*Result, error) {
 		log = io.Discard
 	}
 	as := o.Assets
-	rel, err := sdk.KernelRelease(filepath.Join(o.ImageDir, "kernel-ranchu"))
+	ki, err := sdk.InspectKernel(filepath.Join(o.ImageDir, "kernel-ranchu"))
 	if err != nil {
 		return nil, err
 	}
-	ts, err := LoadTargets(as)
+	t, err := ResolveTarget(as, ki)
 	if err != nil {
 		return nil, err
 	}
-	t, err := ts.Match(rel)
-	if err != nil {
-		return nil, err
-	}
-	fmt.Fprintf(log, "kernel %s -> target %s (KMI %s)\n", rel, t.ID, t.KMI)
-	res := &Result{Target: t, Kernel: rel, Is16K: sdk.PageSize16K(o.ImageDir)}
-	if strings.HasPrefix(as.Variant, "kernelsu-next") && res.Is16K && !as.Has(AndroidKsud(as.Variant, as.Version)) {
+	fmt.Fprintf(log, "kernel %s (%s) -> target %s (KMI %s)\n", ki.Release, ki.Arch, t.ID, t.KMI)
+	res := &Result{Target: t, Arch: ki.Arch, Kernel: ki.Release, Is16K: sdk.PageSize16K(o.ImageDir)}
+	if strings.HasPrefix(as.Variant, "kernelsu-next") && res.Is16K &&
+		(ki.Arch == sdk.ArchARM64 || !as.Has(AndroidKsud(as.Variant, as.Version))) {
 		msg := "this is a 16 KB image. The KernelSU-Next manager ships a ksud that is not 16 KB aligned, " +
 			"and this release has no 16 KB aligned ksud to replace it, so root will not activate (KernelSU works)."
 		if as.Variant == release.SusfsVariant && !o.Force {
@@ -191,20 +274,42 @@ func Patch(o Options) (*Result, error) {
 	v := as.Version
 	ko := o.KoPath
 	if ko == "" {
-		if ko, err = as.Get(fmt.Sprintf("%s_%s-%s_kernelsu.ko", t.ID, as.Variant, v)); err != nil {
+		var koName string
+		if ki.Arch == sdk.ArchARM64 {
+			koName = ARM64LKM(as, t.KMI)
+		} else {
+			koName = fmt.Sprintf("%s_%s-%s_kernelsu.ko", t.ID, as.Variant, v)
+		}
+		if ko, err = as.Get(koName); err != nil {
 			return nil, err
 		}
 	}
-	triple, ext := HostTriple()
 	ksud := o.KsudPath
 	if ksud == "" {
-		if ksud, err = as.Get(fmt.Sprintf("ksud-%s-%s-%s%s", as.Variant, v, triple, ext)); err != nil {
+		ksudName, err := HostKsudName(as)
+		if err != nil {
+			return nil, err
+		}
+		if ksud, err = as.Get(ksudName); err != nil {
 			return nil, err
 		}
 	}
-	ksuinit, err := as.Get(fmt.Sprintf("ksuinit-x86_64-%s-%s", as.Variant, v))
-	if err != nil {
-		return nil, err
+	var ksuinit string
+	if ki.Arch == sdk.ArchARM64 {
+		// Upstream tiann/KernelSU ships ksuinit-aarch64; KernelSU-Next embeds aarch64/ksuinit inside ksud.
+		if as.Has("ksuinit-aarch64") {
+			if ksuinit, err = as.Get("ksuinit-aarch64"); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		initName := fmt.Sprintf("ksuinit-x86_64-%s-%s", as.Variant, v)
+		if !as.Has(initName) && as.Has("ksuinit-x86_64") {
+			initName = "ksuinit-x86_64"
+		}
+		if ksuinit, err = as.Get(initName); err != nil {
+			return nil, err
+		}
 	}
 	if runtime.GOOS != "windows" {
 		if st, err := os.Stat(ksud); err == nil {
@@ -222,8 +327,11 @@ func Patch(o Options) (*Result, error) {
 	if err := copyFile(src, workIn); err != nil {
 		return nil, err
 	}
-	args := []string{"boot-patch", "-b", workIn, "--ramdisk", "--arch", "x86_64",
-		"-m", ko, "-i", ksuinit, "--kmi", t.KMI, "-o", tmp, "--out-name", "patched.img"}
+	args := []string{"boot-patch", "-b", workIn, "--ramdisk", "--arch", ki.Arch,
+		"-m", ko, "--kmi", t.KMI, "-o", tmp, "--out-name", "patched.img"}
+	if ksuinit != "" {
+		args = append(args, "-i", ksuinit)
+	}
 	if o.AllowShell {
 		args = append(args, "--allow-shell")
 	}
@@ -257,7 +365,7 @@ func Patch(o Options) (*Result, error) {
 	if err := copyFile(out, dst); err != nil {
 		return nil, err
 	}
-	stamp, _ := json.MarshalIndent(Stamp{Variant: as.Variant, Version: v, Target: t.ID, Kernel: rel}, "", "  ")
+	stamp, _ := json.MarshalIndent(Stamp{Variant: as.Variant, Version: v, Arch: ki.Arch, Target: t.ID, Kernel: ki.Release}, "", "  ")
 	if err := os.WriteFile(filepath.Join(o.ImageDir, StampName), stamp, 0o644); err != nil {
 		return nil, err
 	}

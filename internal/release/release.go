@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/leemikepop/avd-kernelsu-x86_64/internal/sdk"
 )
 
 // Variants are the builds a release can carry, as in .github/avd-targets.json.
@@ -27,13 +29,50 @@ var Variants = []string{"kernelsu", "kernelsu-next", "kernelsu-next-susfs"}
 const SusfsVariant = "kernelsu-next-susfs"
 
 var (
-	// Repo is owner/name of the repository whose releases are used.
+	// Repo is owner/name of the repository whose releases are used for x86_64 AVDs.
 	Repo = envOr("AVD_KSU_REPO", "leemikepop/avd-kernelsu-x86_64")
+	// UpstreamRepos are the upstream GitHub repositories whose standard GKI LKM releases are
+	// used for arm64 AVDs (arm64 GKI kernels have a stable KMI, so upstream LKMs load directly).
+	UpstreamRepos = map[string]string{
+		"kernelsu":      "tiann/KernelSU",
+		"kernelsu-next": "KernelSU-Next/KernelSU-Next",
+	}
+	// minUpstreamVersion is the oldest upstream version whose host ksud supports `boot-patch --ramdisk`.
+	minUpstreamVersion = map[string]string{
+		"kernelsu":      "v3.3.0",
+		"kernelsu-next": "v3.4.0",
+	}
 	// APIBase is the GitHub API root (replaced in tests).
 	APIBase = "https://api.github.com"
 	// Client is used for every request.
 	Client = &http.Client{Timeout: 10 * time.Minute}
 )
+
+// SupportsArch reports whether variant has releases for arch (sdk.ArchX86_64 or sdk.ArchARM64).
+func SupportsArch(variant, arch string) bool {
+	if arch == "" || arch == sdk.ArchX86_64 {
+		for _, v := range Variants {
+			if v == variant {
+				return true
+			}
+		}
+		return false
+	}
+	if arch == sdk.ArchARM64 {
+		return UpstreamRepos[variant] != ""
+	}
+	return false
+}
+
+func repoFor(variant, arch string) (string, error) {
+	if arch == sdk.ArchARM64 {
+		if r := UpstreamRepos[variant]; r != "" {
+			return r, nil
+		}
+		return "", fmt.Errorf("%s is only available for x86_64 AVDs; use kernelsu or kernelsu-next for arm64", variant)
+	}
+	return Repo, nil
+}
 
 // CacheDir is where downloaded assets are kept: $AVD_KSU_CACHE or ~/.cache/avd-ksu. Keep it short:
 // long paths hit MAX_PATH on Windows.
@@ -108,12 +147,46 @@ func compareKeys(a, b []int) int {
 	return len(a) - len(b)
 }
 
-// List returns the releases of variant, newest version first (drafts left out).
-func List(variant string) ([]*Release, error) {
+// CompareVersion compares two release version strings (<0 if a < b, >0 if a > b).
+func CompareVersion(a, b string) int { return compareKeys(VersionKey(a), VersionKey(b)) }
+
+// List returns the x86_64 releases of variant, newest version first (drafts left out).
+func List(variant string) ([]*Release, error) { return ListFor(variant, sdk.ArchX86_64) }
+
+// hasARM64Assets reports whether an upstream release ships both a host ksud and ARM64 GKI LKMs.
+func hasARM64Assets(r *Release) bool {
+	var hasHostKsud, hasLKM bool
+	for _, a := range r.Assets {
+		if strings.HasPrefix(a.Name, "ksud-") && !strings.HasSuffix(a.Name, "-android") {
+			hasHostKsud = true
+		}
+		if strings.HasSuffix(a.Name, "_kernelsu.ko") &&
+			!strings.HasPrefix(a.Name, "lkm-x86_64-") &&
+			!strings.HasPrefix(a.Name, "x86_64_") &&
+			!strings.HasPrefix(a.Name, "x86_64-") {
+			hasLKM = true
+		}
+	}
+	return hasHostKsud && hasLKM
+}
+
+// ListFor returns the releases of variant for arch, newest version first (drafts left out).
+func ListFor(variant, arch string) ([]*Release, error) {
+	if arch == "" {
+		arch = sdk.ArchX86_64
+	}
+	repo, err := repoFor(variant, arch)
+	if err != nil {
+		return nil, err
+	}
+	maxPages := 10
+	if arch == sdk.ArchARM64 {
+		maxPages = 3
+	}
 	prefix := variant + "-"
 	var out []*Release
-	for page := 1; page <= 10; page++ {
-		resp, err := get(fmt.Sprintf("%s/repos/%s/releases?per_page=100&page=%d", APIBase, Repo, page), true)
+	for page := 1; page <= maxPages; page++ {
+		resp, err := get(fmt.Sprintf("%s/repos/%s/releases?per_page=100&page=%d", APIBase, repo, page), true)
 		if err != nil {
 			return nil, err
 		}
@@ -123,30 +196,61 @@ func List(variant string) ([]*Release, error) {
 		if err != nil {
 			return nil, fmt.Errorf("release list: %w", err)
 		}
+		before := len(out)
 		for _, r := range rels {
-			// "kernelsu-" must not match "kernelsu-next-...": the version starts with v.
-			if !r.Draft && strings.HasPrefix(r.TagName, prefix+"v") {
+			if r.Draft {
+				continue
+			}
+			if arch == sdk.ArchARM64 {
+				minVer := minUpstreamVersion[variant]
+				if strings.HasPrefix(r.TagName, "v") &&
+					(minVer == "" || CompareVersion(r.TagName, minVer) >= 0) &&
+					hasARM64Assets(r) {
+					out = append(out, r)
+				}
+			} else if strings.HasPrefix(r.TagName, prefix+"v") {
+				// "kernelsu-" must not match "kernelsu-next-...": the version starts with v.
 				out = append(out, r)
 			}
 		}
-		if len(rels) < 100 {
+		if len(rels) < 100 || (arch == sdk.ArchARM64 && len(out) > 0 && len(out) == before) {
 			break
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
-		return compareKeys(VersionKey(out[i].Version(variant)), VersionKey(out[j].Version(variant))) > 0
+		return compareKeys(VersionKey(out[i].VersionFor(variant, arch)), VersionKey(out[j].VersionFor(variant, arch))) > 0
 	})
 	return out, nil
 }
 
-// Version is the tag without the "<variant>-" prefix.
-func (r *Release) Version(variant string) string { return strings.TrimPrefix(r.TagName, variant+"-") }
+// Version is the tag without the "<variant>-" prefix (for x86_64 repo releases).
+func (r *Release) Version(variant string) string { return r.VersionFor(variant, sdk.ArchX86_64) }
 
-// Find returns the release of variant for an exact version, or with version "" the highest
-// non-prerelease version (the highest prerelease when the variant has only prereleases, as the
-// kernelsu-next-susfs preview does).
+// VersionFor returns the version string for a release tag of variant and arch.
+func (r *Release) VersionFor(variant, arch string) string {
+	if arch == sdk.ArchARM64 {
+		return r.TagName
+	}
+	return strings.TrimPrefix(r.TagName, variant+"-")
+}
+
+// Find returns the x86_64 release of variant for version ("" = latest).
 func Find(variant, version string) (*Release, error) {
-	rels, err := List(variant)
+	return FindFor(variant, sdk.ArchX86_64, version)
+}
+
+// FindFor returns the release of variant and arch for an exact version, or with version "" the
+// highest non-prerelease version (the highest prerelease when the variant has only prereleases,
+// as the kernelsu-next-susfs preview does).
+func FindFor(variant, arch, version string) (*Release, error) {
+	if arch == "" {
+		arch = sdk.ArchX86_64
+	}
+	repo, err := repoFor(variant, arch)
+	if err != nil {
+		return nil, err
+	}
+	rels, err := ListFor(variant, arch)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +258,7 @@ func Find(variant, version string) (*Release, error) {
 	for _, r := range rels {
 		switch {
 		case version != "":
-			if r.Version(variant) == version {
+			if r.VersionFor(variant, arch) == version {
 				return r, nil
 			}
 		case !r.Prerelease:
@@ -170,12 +274,13 @@ func Find(variant, version string) (*Release, error) {
 	if v == "" {
 		v = "(latest)"
 	}
-	return nil, fmt.Errorf("no release for %s %s in %s", variant, v, Repo)
+	return nil, fmt.Errorf("no release for %s (%s) %s in %s", variant, arch, v, repo)
 }
 
 // Assets are the files of one release, from GitHub (cached) or from a local directory.
 type Assets struct {
 	Variant string
+	Arch    string // sdk.ArchX86_64 (default) or sdk.ArchARM64
 	Version string
 	Tag     string // the release tag, "" for a local directory
 	URL     string // the release page
@@ -185,12 +290,21 @@ type Assets struct {
 	log     io.Writer
 }
 
-// Open finds the release (or reads localDir, the hidden --assets-dir) and its SHA256SUMS.
+// Open finds the x86_64 release (or reads localDir) and its SHA256SUMS.
 func Open(variant, version, localDir string, log io.Writer) (*Assets, error) {
+	return OpenFor(variant, sdk.ArchX86_64, version, localDir, log)
+}
+
+// OpenFor finds the release for variant and arch (or reads localDir, the hidden --assets-dir)
+// and its SHA256SUMS when present.
+func OpenFor(variant, arch, version, localDir string, log io.Writer) (*Assets, error) {
+	if arch == "" {
+		arch = sdk.ArchX86_64
+	}
 	if log == nil {
 		log = io.Discard
 	}
-	a := &Assets{Variant: variant, files: map[string]string{}, sums: map[string]string{}, log: log}
+	a := &Assets{Variant: variant, Arch: arch, files: map[string]string{}, sums: map[string]string{}, log: log}
 	if localDir != "" {
 		a.local = localDir
 		ents, err := os.ReadDir(localDir)
@@ -207,11 +321,11 @@ func Open(variant, version, localDir string, log io.Writer) (*Assets, error) {
 			}
 		}
 	} else {
-		rel, err := Find(variant, version)
+		rel, err := FindFor(variant, arch, version)
 		if err != nil {
 			return nil, err
 		}
-		a.Version = rel.TagName[len(variant)+1:]
+		a.Version = rel.VersionFor(variant, arch)
 		a.Tag, a.URL = rel.TagName, rel.HTMLURL
 		for _, f := range rel.Assets {
 			a.files[f.Name] = f.URL
@@ -240,7 +354,8 @@ func Open(variant, version, localDir string, log io.Writer) (*Assets, error) {
 	return a, nil
 }
 
-// guessVersion reads the version from a host ksud name: ksud-<variant>-<version>-<triple>.
+// guessVersion reads the version from a host ksud name (ksud-<variant>-<version>-<triple>) or
+// an upstream manager APK (KernelSU_v3.3.2_...apk / KernelSU_Next_v3.4.2_...apk).
 func (a *Assets) guessVersion() string {
 	prefix := "ksud-" + a.Variant + "-v"
 	for name := range a.files {
@@ -251,6 +366,16 @@ func (a *Assets) guessVersion() string {
 		for _, arch := range []string{"-x86_64-", "-aarch64-"} {
 			if i := strings.Index(rest, arch); i > 0 {
 				return rest[:i]
+			}
+		}
+	}
+	for _, apkPrefix := range []string{"KernelSU_Next_", "KernelSU_"} {
+		for name := range a.files {
+			if strings.HasPrefix(name, apkPrefix+"v") && strings.HasSuffix(name, ".apk") {
+				rest := strings.TrimPrefix(name, apkPrefix)
+				if i := strings.IndexByte(rest, '_'); i > 0 {
+					return rest[:i]
+				}
 			}
 		}
 	}
@@ -294,7 +419,11 @@ func (a *Assets) get(name string, fresh bool) (string, error) {
 		}
 		return src, nil
 	}
-	path := filepath.Join(CacheDir(), a.Variant, a.Version, name)
+	base := filepath.Join(CacheDir(), a.Variant, a.Version)
+	if a.Arch == sdk.ArchARM64 {
+		base = filepath.Join(CacheDir(), a.Arch, a.Variant, a.Version)
+	}
+	path := filepath.Join(base, name)
 	_, statErr := os.Stat(path)
 	downloaded := fresh || statErr != nil
 	if downloaded {

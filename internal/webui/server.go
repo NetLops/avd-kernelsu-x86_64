@@ -15,10 +15,12 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -50,8 +52,15 @@ type Server struct {
 	job *job
 
 	cacheMu sync.Mutex
-	assets  map[string]cachedAssets // "<variant> <version>"
-	lists   map[string]cachedList   // variant
+	assets  map[string]cachedAssets // "<arch> <variant> <version>"
+	lists   map[string]cachedList   // "<arch> <variant>"
+	kernels map[string]cachedKernel // kernel-ranchu path
+}
+
+type cachedKernel struct {
+	info  sdk.KernelInfo
+	mtime int64
+	size  int64
 }
 
 type cachedAssets struct {
@@ -66,16 +75,19 @@ type cachedList struct {
 
 const cacheFor = 10 * time.Minute
 
-// openAssets is release.Open with a short cache: the GitHub API allows 60 requests an hour
+// openAssets is release.OpenFor with a short cache: the GitHub API allows 60 requests an hour
 // without a token.
-func (s *Server) openAssets(variant, version string) (*release.Assets, error) {
-	key := variant + " " + version
+func (s *Server) openAssets(variant, arch, version string) (*release.Assets, error) {
+	if arch == "" {
+		arch = sdk.ArchX86_64
+	}
+	key := arch + " " + variant + " " + version
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
 	if c, ok := s.assets[key]; ok && time.Since(c.when) < cacheFor {
 		return c.as, nil
 	}
-	as, err := release.Open(variant, version, s.AssetsDir, s.Log)
+	as, err := release.OpenFor(variant, arch, version, s.AssetsDir, s.Log)
 	if err != nil {
 		return nil, err
 	}
@@ -86,21 +98,82 @@ func (s *Server) openAssets(variant, version string) (*release.Assets, error) {
 	return as, nil
 }
 
-func (s *Server) listReleases(variant string) ([]*release.Release, error) {
+func (s *Server) listReleases(variant, arch string) ([]*release.Release, error) {
+	if arch == "" {
+		arch = sdk.ArchX86_64
+	}
+	key := arch + " " + variant
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
-	if c, ok := s.lists[variant]; ok && time.Since(c.when) < cacheFor {
+	if c, ok := s.lists[key]; ok && time.Since(c.when) < cacheFor {
 		return c.rels, nil
 	}
-	rels, err := release.List(variant)
+	rels, err := release.ListFor(variant, arch)
 	if err != nil {
 		return nil, err
 	}
 	if s.lists == nil {
 		s.lists = map[string]cachedList{}
 	}
-	s.lists[variant] = cachedList{rels, time.Now()}
+	s.lists[key] = cachedList{rels, time.Now()}
 	return rels, nil
+}
+
+// inspectKernel caches sdk.InspectKernel by file mtime+size so refreshing the AVD table does
+// not repeatedly decompress 40 MB arm64 kernel images.
+func (s *Server) inspectKernel(path string) (sdk.KernelInfo, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return sdk.KernelInfo{}, err
+	}
+	mtime, size := st.ModTime().UnixNano(), st.Size()
+	s.cacheMu.Lock()
+	if c, ok := s.kernels[path]; ok && c.mtime == mtime && c.size == size {
+		s.cacheMu.Unlock()
+		return c.info, nil
+	}
+	s.cacheMu.Unlock()
+	ki, err := sdk.InspectKernel(path)
+	if err != nil {
+		return sdk.KernelInfo{}, err
+	}
+	s.cacheMu.Lock()
+	if s.kernels == nil {
+		s.kernels = map[string]cachedKernel{}
+	}
+	s.kernels[path] = cachedKernel{info: ki, mtime: mtime, size: size}
+	s.cacheMu.Unlock()
+	return ki, nil
+}
+
+// detectAVDArches returns the architectures present in configured AVDs (without decompressing
+// kernels), falling back to the host architecture when no AVDs exist yet.
+func detectAVDArches() []string {
+	avds, _ := sdk.ListAVDs()
+	seen := map[string]bool{}
+	for _, a := range avds {
+		abi := a.Config["abi.type"]
+		cpu := a.Config["hw.cpu.arch"]
+		switch {
+		case abi == "arm64-v8a" || cpu == "arm64" || cpu == "aarch64":
+			seen[sdk.ArchARM64] = true
+		case abi == "x86_64" || cpu == "x86_64":
+			seen[sdk.ArchX86_64] = true
+		}
+	}
+	if len(seen) == 0 {
+		if runtime.GOARCH == "arm64" {
+			return []string{sdk.ArchARM64}
+		}
+		return []string{sdk.ArchX86_64}
+	}
+	out := make([]string, 0, len(seen))
+	for _, arch := range []string{sdk.ArchX86_64, sdk.ArchARM64} {
+		if seen[arch] {
+			out = append(out, arch)
+		}
+	}
+	return out
 }
 
 // New makes a server with a fresh random token.
@@ -278,6 +351,7 @@ var apiRe = regexp.MustCompile(`android-([0-9.]+)`)
 type AVDInfo struct {
 	Name     string      `json:"name"`
 	API      string      `json:"api"`
+	Arch     string      `json:"arch,omitempty"`
 	Image    string      `json:"image"`
 	Kernel   string      `json:"kernel"`
 	Page16K  bool        `json:"page16k"`
@@ -297,12 +371,26 @@ func (s *Server) apiAVDs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	var targets *patch.Targets
-	if v := r.URL.Query().Get("variant"); v != "" {
-		if as, err := s.openAssets(v, r.URL.Query().Get("version")); err == nil {
-			targets, _ = patch.LoadTargets(as)
+	variant := r.URL.Query().Get("variant")
+	version := r.URL.Query().Get("version")
+	assetsByArch := map[string]*release.Assets{}
+	assetsErrByArch := map[string]error{}
+	getAssets := func(arch string) (*release.Assets, error) {
+		if as, ok := assetsByArch[arch]; ok {
+			return as, nil
 		}
+		if err, ok := assetsErrByArch[arch]; ok {
+			return nil, err
+		}
+		as, err := s.openAssets(variant, arch, version)
+		if err != nil {
+			assetsErrByArch[arch] = err
+			return nil, err
+		}
+		assetsByArch[arch] = as
+		return as, nil
 	}
+
 	running := map[string]string{}
 	for serial, name := range device.RunningAVDs() {
 		running[name] = serial
@@ -331,11 +419,27 @@ func (s *Server) apiAVDs(w http.ResponseWriter, r *http.Request) {
 		in.Page16K = sdk.PageSize16K(img)
 		in.Ramdisk = patch.RamdiskState(img)
 		in.InPlace = patch.InPlace(img)
-		if in.Kernel, err = sdk.KernelRelease(filepath.Join(img, "kernel-ranchu")); err != nil {
+		ki, err := s.inspectKernel(filepath.Join(img, "kernel-ranchu"))
+		if err != nil {
 			in.Error = err.Error()
-		} else if targets != nil {
-			if t, err := targets.Match(in.Kernel); err == nil {
-				in.Target = t.ID
+			out = append(out, in)
+			continue
+		}
+		in.Arch = ki.Arch
+		in.Kernel = ki.Release
+		if variant != "" {
+			if !release.SupportsArch(variant, ki.Arch) {
+				in.Problems = variant + " is x86_64 only"
+			} else if as, err := getAssets(ki.Arch); err == nil {
+				if t, err := patch.ResolveTarget(as, ki); err == nil {
+					in.Target = t.ID
+				}
+				if _, err := patch.HostKsudName(as); err != nil {
+					in.Problems = err.Error()
+				}
+			}
+			if in.Problems == "" && ki.Arch == sdk.ArchARM64 && in.Page16K && strings.HasPrefix(variant, "kernelsu-next") {
+				in.Problems = "No 16 KB arm64 ksud in KernelSU Next; use KernelSU"
 			}
 		}
 		out = append(out, in)
@@ -350,22 +454,53 @@ func (s *Server) apiVersions(w http.ResponseWriter, r *http.Request) {
 		Prerelease bool   `json:"prerelease"`
 		URL        string `json:"url"`
 	}
+	arches := detectAVDArches()
+	if q := r.URL.Query().Get("arch"); q != "" {
+		arches = []string{q}
+	}
 	out := []ver{}
 	if s.AssetsDir != "" {
-		if as, err := s.openAssets(variant, ""); err == nil {
-			out = append(out, ver{Version: as.Version})
+		for _, arch := range arches {
+			if !release.SupportsArch(variant, arch) {
+				continue
+			}
+			if as, err := s.openAssets(variant, arch, ""); err == nil {
+				out = append(out, ver{Version: as.Version})
+				break
+			}
 		}
 		writeJSON(w, out)
 		return
 	}
-	rels, err := s.listReleases(variant)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
+	seen := map[string]bool{}
+	var lastErr error
+	queried := 0
+	for _, arch := range arches {
+		if !release.SupportsArch(variant, arch) {
+			continue
+		}
+		queried++
+		rels, err := s.listReleases(variant, arch)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		for _, rel := range rels {
+			v := rel.VersionFor(variant, arch)
+			if seen[v] {
+				continue
+			}
+			seen[v] = true
+			out = append(out, ver{v, rel.Prerelease, rel.HTMLURL})
+		}
+	}
+	if len(out) == 0 && queried > 0 && lastErr != nil {
+		writeErr(w, http.StatusBadGateway, lastErr)
 		return
 	}
-	for _, r := range rels {
-		out = append(out, ver{r.Version(variant), r.Prerelease, r.HTMLURL})
-	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return release.CompareVersion(out[i].Version, out[j].Version) > 0
+	})
 	writeJSON(w, out)
 }
 

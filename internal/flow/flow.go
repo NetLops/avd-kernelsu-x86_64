@@ -136,6 +136,7 @@ func SaveSetup(avd string, s *Setup) error {
 type Plan struct {
 	Opts      Options
 	ImageDir  string
+	Arch      string
 	Assets    *release.Assets
 	Target    patch.Target
 	Is16K     bool
@@ -176,28 +177,33 @@ func Prepare(o Options, log io.Writer) (*Plan, error) {
 			return nil, fmt.Errorf("%s is running (%s): close it first", o.AVD, serial)
 		}
 	}
-	rel, err := sdk.KernelRelease(filepath.Join(img, "kernel-ranchu"))
+	ki, err := sdk.InspectKernel(filepath.Join(img, "kernel-ranchu"))
 	if err != nil {
 		return nil, err
 	}
-	as, err := release.Open(o.Variant, o.Version, o.AssetsDir, log)
+	if !release.SupportsArch(o.Variant, ki.Arch) {
+		return nil, fmt.Errorf("%s is only available for x86_64 AVDs; use kernelsu or kernelsu-next for arm64", o.Variant)
+	}
+	as, err := release.OpenFor(o.Variant, ki.Arch, o.Version, o.AssetsDir, log)
 	if err != nil {
 		return nil, err
 	}
-	ts, err := patch.LoadTargets(as)
+	t, err := patch.ResolveTarget(as, ki)
 	if err != nil {
 		return nil, err
 	}
-	t, err := ts.Match(rel)
-	if err != nil {
+	if _, err := patch.HostKsudName(as); err != nil {
 		return nil, err
 	}
-	p := &Plan{Opts: o, ImageDir: img, Assets: as, Target: t, Is16K: sdk.PageSize16K(img), APK: managerAPK(as)}
+	p := &Plan{Opts: o, ImageDir: img, Arch: ki.Arch, Assets: as, Target: t, Is16K: sdk.PageSize16K(img), APK: managerAPK(as)}
 	if p.APK == "" {
 		return nil, fmt.Errorf("%s %s has no manager APK attached; use a newer release", o.Variant, as.Version)
 	}
 	next := strings.HasPrefix(o.Variant, "kernelsu-next")
 	if next && p.Is16K {
+		if ki.Arch == sdk.ArchARM64 {
+			return nil, fmt.Errorf("16 KB arm64 image: %s %s has no 16 KB aligned ksud for arm64; use kernelsu instead", o.Variant, as.Version)
+		}
 		if !as.Has(patch.AndroidKsud(o.Variant, as.Version)) {
 			return nil, fmt.Errorf("16 KB image: %s %s has no 16 KB aligned ksud, so root cannot work here", o.Variant, as.Version)
 		}
@@ -320,7 +326,7 @@ func Run(ctx context.Context, p *Plan, ui UI) (err error) {
 	}); err != nil {
 		return err
 	}
-	if p.Is16K && strings.HasPrefix(o.Variant, "kernelsu-next") {
+	if p.Is16K && p.Arch == sdk.ArchX86_64 && strings.HasPrefix(o.Variant, "kernelsu-next") {
 		if err = r.step("ksud", "Install the 16 KB aligned ksud", func() error {
 			return ksu.InstallKsud(adb, as, ui)
 		}); err != nil {
