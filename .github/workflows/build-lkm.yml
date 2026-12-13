@@ -24,6 +24,9 @@ on:
         type: choice
         options: [auto, x86_64, aarch64, all]
         default: auto
+      susfs_repo:
+        description: Fork repo (owner/name) for kernelsu-next-susfs
+        default: leemikepop/KernelSU-Next
   # PRs build every target with the default inputs (kernelsu @ v3.3.1).
   pull_request:
     paths:
@@ -44,6 +47,7 @@ on:
       ref: { type: string, required: true }
       target: { type: string, default: all }
       arch: { type: string, default: auto }
+      susfs_repo: { type: string, default: leemikepop/KernelSU-Next }
 
 permissions:
   contents: read
@@ -61,12 +65,13 @@ jobs:
           TARGET: ${{ inputs.target || 'all' }}
           VARIANT: ${{ inputs.variant || 'kernelsu' }}
           ARCH: ${{ inputs.arch || 'auto' }}
+          SUSFS_REPO: ${{ inputs.susfs_repo || 'leemikepop/KernelSU-Next' }}
         run: |
           case "$VARIANT" in
             kernelsu) echo "upstream=tiann/KernelSU" >> "$GITHUB_OUTPUT" ;;
             kernelsu-next) echo "upstream=KernelSU-Next/KernelSU-Next" >> "$GITHUB_OUTPUT" ;;
             # KernelSU-Next + the SUSFS guard LKM (x86_64 & arm64), from a fork branch (preview builds).
-            kernelsu-next-susfs) echo "upstream=${{ github.repository_owner }}/KernelSU-Next" >> "$GITHUB_OUTPUT" ;;
+            kernelsu-next-susfs) echo "upstream=$SUSFS_REPO" >> "$GITHUB_OUTPUT" ;;
             *) echo "unknown variant $VARIANT"; exit 1 ;;
           esac
           if [ "$ARCH" = auto ]; then
