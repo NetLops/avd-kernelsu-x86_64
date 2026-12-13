@@ -57,6 +57,18 @@ if grep -q '^CONFIG_RUST=y' "$CONFIG"; then
   sed -i 's/^always-\$(CONFIG_RUST)\(\s*+= target.json\)/always-$(CONFIG_RUST_BUILD_SKIPPED_FOR_LKM)\1/' scripts/Makefile
 fi
 
+# Android 13/14 arm64 GKI configs bake Google's buildbot absolute path into
+# CONFIG_UNUSED_KSYMS_WHITELIST; create an empty placeholder so gen_autoksyms.sh
+# succeeds during modules_prepare without modifying .config.
+WL=$(sed -n 's/^CONFIG_UNUSED_KSYMS_WHITELIST="\(.*\)"$/\1/p' "$CONFIG")
+if [ -n "$WL" ] && [ ! -e "$WL" ] && [ ! -e "$KSRC/$WL" ]; then
+  if [[ "$WL" = /* ]]; then
+    mkdir -p "$(dirname "$WL")" && : > "$WL"
+  else
+    mkdir -p "$(dirname "$KSRC/$WL")" && : > "$KSRC/$WL"
+  fi
+fi
+
 echo "== olddefconfig"
 cp "$CONFIG" "$KDIR/.config"
 make O="$KDIR" olddefconfig >/dev/null
@@ -68,7 +80,7 @@ if [ -n "$DRIFT" ]; then echo "!! config drift vs device:"; echo "$DRIFT" | head
 
 echo "== modules_prepare"
 make O="$KDIR" -j"$(nproc)" modules_prepare > "$OUT/modules_prepare.log" 2>&1 \
-  || { grep -nE 'rror|\*\*\*' "$OUT/modules_prepare.log" | head -20; exit 1; }
+  || { grep -niE 'error|fatal|\*\*\*' "$OUT/modules_prepare.log" | head -40 || true; tail -30 "$OUT/modules_prepare.log"; exit 1; }
 make O="$KDIR" -j"$(nproc)" security/selinux/built-in.a > /dev/null
 
 echo "== KernelSU source @ $KSU_REF"
@@ -103,7 +115,7 @@ KSU_MAKE_ARGS=(CONFIG_KSU=m)
 [ "$ARCH" = x86_64 ] && KSU_MAKE_ARGS+=(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=y)
 make -C "$KDIR" M="$PWD" src="$PWD" -j"$(nproc)" modules \
   "${KSU_MAKE_ARGS[@]}" > "$OUT/module.log" 2>&1 \
-  || { grep -nE 'error' "$OUT/module.log" | head -20; exit 1; }
+  || { grep -niE 'error|fatal|undefined|\*\*\*' "$OUT/module.log" | head -40 || true; tail -30 "$OUT/module.log"; exit 1; }
 grep -E -- '-- KernelSU(-Next)? (version|tag):' "$OUT/module.log" | sort -u
 llvm-strip -d kernelsu.ko
 cp kernelsu.ko "$OUT/kernelsu.ko"
@@ -117,7 +129,7 @@ if [ "${BUILD_SUSFS:-0}" = 1 ]; then
   [ -d "$W/KernelSU/kernel/susfs" ] || { echo "!! $KSU_REF has no kernel/susfs"; exit 1; }
   cd "$W/KernelSU/kernel/susfs"
   make -C "$KDIR" M="$PWD" -j"$(nproc)" modules > "$OUT/susfs.log" 2>&1 \
-    || { grep -nE 'error' "$OUT/susfs.log" | head -20; exit 1; }
+    || { grep -niE 'error|fatal|undefined|\*\*\*' "$OUT/susfs.log" | head -40 || true; tail -30 "$OUT/susfs.log"; exit 1; }
   llvm-strip -d susfs_guard_lkm.ko
   cp susfs_guard_lkm.ko "$OUT/susfs_guard_lkm.ko"
   ls -la "$OUT/susfs_guard_lkm.ko"
