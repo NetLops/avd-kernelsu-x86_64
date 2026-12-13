@@ -57,17 +57,19 @@ if grep -q '^CONFIG_RUST=y' "$CONFIG"; then
   sed -i 's/^always-\$(CONFIG_RUST)\(\s*+= target.json\)/always-$(CONFIG_RUST_BUILD_SKIPPED_FOR_LKM)\1/' scripts/Makefile
 fi
 
-# Android 13/14 arm64 GKI configs bake Google's buildbot absolute path into
-# CONFIG_UNUSED_KSYMS_WHITELIST; create an empty placeholder so gen_autoksyms.sh
-# succeeds during modules_prepare without modifying .config.
-WL=$(sed -n 's/^CONFIG_UNUSED_KSYMS_WHITELIST="\(.*\)"$/\1/p' "$CONFIG")
-if [ -n "$WL" ] && [ ! -e "$WL" ] && [ ! -e "$KSRC/$WL" ]; then
-  if [[ "$WL" = /* ]]; then
-    mkdir -p "$(dirname "$WL")" && : > "$WL"
-  else
-    mkdir -p "$(dirname "$KSRC/$WL")" && : > "$KSRC/$WL"
+# Android GKI arm64 configs bake buildbot/Bazel paths into CONFIG_UNUSED_KSYMS_WHITELIST
+# (5.15/6.1) and CONFIG_MODULE_SIG_PROTECT_LIST (6.12); create empty placeholders when absent
+# so modules_prepare and modpost succeed without modifying .config.
+for cfg_key in CONFIG_UNUSED_KSYMS_WHITELIST CONFIG_MODULE_SIG_PROTECT_LIST; do
+  list_path=$(sed -n "s/^${cfg_key}=\"\\(.*\\)\"\$/\\1/p" "$CONFIG")
+  if [ -n "$list_path" ] && [ ! -e "$list_path" ] && [ ! -e "$KSRC/$list_path" ]; then
+    if [[ "$list_path" = /* ]]; then
+      mkdir -p "$(dirname "$list_path")" && : > "$list_path"
+    else
+      mkdir -p "$(dirname "$KSRC/$list_path")" && : > "$KSRC/$list_path"
+    fi
   fi
-fi
+done
 
 echo "== olddefconfig"
 cp "$CONFIG" "$KDIR/.config"
